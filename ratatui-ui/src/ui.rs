@@ -12,7 +12,7 @@ use crate::app::{
     App, ClickTarget, HistoryAction, HitRegion, Modal, SettingField, ToastKind, VizMode, EQ_BARS,
     EXPORT_DEFAULT_DIR,
 };
-use crate::theme::Palette;
+use crate::theme::{Palette, VisPalette};
 
 const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -367,10 +367,12 @@ fn eq_line(app: &App, width: usize) -> Line<'static> {
             &app.smooth_wave,
             width,
             app.palette,
+            app.vis,
             app.status.state == "paused",
         );
     }
     let palette = app.palette;
+    let vis = app.vis;
     let mut spans = Vec::with_capacity(width);
     for i in 0..width {
         let src = if width > EQ_BARS {
@@ -379,11 +381,13 @@ fn eq_line(app: &App, width: usize) -> Line<'static> {
             i
         };
         let h = app.eq_height(src) as usize;
-        let color = match app.status.state.as_str() {
-            "paused" => palette.desc,
-            _ if h >= 6 => palette.accent,
-            _ if h >= 3 => palette.info,
-            _ => palette.label,
+        let color = if app.status.state.as_str() == "paused" {
+            palette.desc
+        } else if app.eq_peak_height(src) as usize > h {
+            vis.peak
+        } else {
+            // Bottom-to-top height map: stop 0 at the base, stop 15 at full height.
+            vis.spectrum[h * 15 / 7]
         };
         spans.push(Span::styled(
             EQ_RAMP[h].to_string(),
@@ -393,7 +397,13 @@ fn eq_line(app: &App, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-pub fn scope_line(samples: &[f64], width: usize, palette: Palette, paused: bool) -> Line<'static> {
+pub fn scope_line(
+    samples: &[f64],
+    width: usize,
+    palette: Palette,
+    vis: VisPalette,
+    paused: bool,
+) -> Line<'static> {
     const LEFT_DOTS: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
     const RIGHT_DOTS: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
     let mut spans = Vec::with_capacity(width);
@@ -433,15 +443,14 @@ pub fn scope_line(samples: &[f64], width: usize, palette: Palette, paused: bool)
         let amp = s_left.abs().max(s_right.abs());
         let color = if paused {
             palette.desc
-        } else if amp >= 0.65 {
-            palette.accent
-        } else if amp >= 0.25 {
-            palette.info
         } else {
-            palette.label
+            vis.scope[((amp * 5.0) as usize).min(4)]
         };
         let glyph = char::from_u32(0x2800 + bits as u32).unwrap_or('⠀');
-        spans.push(Span::styled(glyph.to_string(), Style::new().fg(color)));
+        spans.push(Span::styled(
+            glyph.to_string(),
+            Style::new().fg(color).bg(vis.bg),
+        ));
     }
     Line::from(spans)
 }
@@ -1384,14 +1393,80 @@ mod tests {
     #[test]
     fn scope_line_renders_braille_chars_matching_width() {
         let palette = Palette::fallback();
+        let vis = VisPalette::fallback();
         for samples in [
             vec![0.0; 16],
             vec![0.0, 0.9, -0.8, 0.3, -0.2, 0.5],
         ] {
-            let line = scope_line(&samples, 20, palette, false);
+            let line = scope_line(&samples, 20, palette, vis, false);
             let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
             assert_eq!(rendered.chars().count(), 20);
             assert!(rendered.chars().all(|c| ('\u{2800}'..='\u{28FF}').contains(&c)));
         }
+    }
+
+    #[test]
+    fn scope_line_paints_amp_mapped_scope_colors_on_vis_bg() {
+        let palette = Palette::fallback();
+        let vis = VisPalette::fallback();
+        // Loud column (amp 0.9) → top scope stop; quiet column (amp ≈0.19) → first stop.
+        let line = scope_line(&[0.9, -0.9, 0.1, 0.0], 4, palette, vis, false);
+        assert_eq!(
+            line.spans[0].style.fg,
+            Some(ratatui::style::Color::Rgb(0, 128, 255))
+        );
+        assert_eq!(line.spans[2].style.fg, Some(ratatui::style::Color::Rgb(0, 255, 0)));
+        assert!(line
+            .spans
+            .iter()
+            .all(|s| s.style.bg == Some(ratatui::style::Color::Rgb(0x12, 0x12, 0x18))));
+        let paused = scope_line(&[0.9, 0.0], 2, palette, vis, true);
+        assert_eq!(paused.spans[0].style.fg, Some(palette.desc));
+    }
+
+    /// 16 visually distinct spectrum stops: Rgb(0x10 + i*0x0e, 0, 0).
+    fn gradient_vis() -> VisPalette {
+        let spectrum: Vec<String> = (0..16)
+            .map(|i| format!("#{:02x}0000", 0x10 + i * 0x0e))
+            .collect();
+        VisPalette::from_spec(&crate::api::VisSpec {
+            bg: "#121218".to_string(),
+            peak: "#ffffff".to_string(),
+            spectrum,
+            scope: vec![],
+        })
+    }
+
+    fn gradient_stop(i: usize) -> ratatui::style::Color {
+        ratatui::style::Color::Rgb((0x10 + i * 0x0e) as u8, 0, 0)
+    }
+
+    #[test]
+    fn eq_line_paints_height_mapped_spectrum_gradient_and_peak_caps() {
+        let mut app = crate::app::tests::test_app();
+        app.vis = gradient_vis();
+        app.status.state = "playing".to_string();
+        app.apply_meter(crate::api::AudioMeter {
+            active: true,
+            bands: vec![0.5; 32],
+            wave: vec![],
+            rms: 0.0,
+            peak: 0.5,
+        });
+        // Bar heights: col0 h=7 (at peak → gradient top), col1 h=0 (bottom stop),
+        // col2 h=4 at peak (mid stop), col3 h=4 under a 7 peak (cap color).
+        app.smooth_bands[0] = 1.0;
+        app.smooth_bands[1] = 0.0;
+        app.smooth_bands[2] = 0.5;
+        app.smooth_bands[3] = 0.5;
+        app.eq_peaks[0] = 1.0;
+        app.eq_peaks[1] = 0.0;
+        app.eq_peaks[2] = 0.5;
+        app.eq_peaks[3] = 1.0;
+        let line = eq_line(&app, 4);
+        assert_eq!(line.spans[0].style.fg, Some(gradient_stop(15)));
+        assert_eq!(line.spans[1].style.fg, Some(gradient_stop(0)));
+        assert_eq!(line.spans[2].style.fg, Some(gradient_stop(8)));
+        assert_eq!(line.spans[3].style.fg, Some(app.vis.peak));
     }
 }

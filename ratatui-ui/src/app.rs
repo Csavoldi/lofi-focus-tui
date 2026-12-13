@@ -8,9 +8,12 @@ use ratatui::layout::{Position, Rect};
 use serde_json::{json, Value};
 
 use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, Status};
-use crate::theme::Palette;
+use crate::theme::{Palette, VisPalette};
 
 pub const EQ_BARS: usize = 96;
+
+/// Classic Winamp peak-hold gravity: how far each peak falls per visualizer tick.
+const PEAK_GRAVITY: f64 = 0.025;
 pub const MAX_PROMPT: usize = 512;
 pub const EXPORT_DEFAULT_DIR: &str = "~/Music/lofi-focus-tui";
 
@@ -176,6 +179,7 @@ pub struct App {
     pub daemon_down: bool,
     pub options: OptionsPayload,
     pub palette: Palette,
+    pub vis: VisPalette,
     pub theme_idx: usize,
     pub sel: Selection,
     pub prompt: String,
@@ -188,6 +192,7 @@ pub struct App {
     pub meter_at: Option<Instant>,
     pub smooth_bands: [f64; EQ_BARS],
     pub smooth_wave: [f64; EQ_BARS],
+    pub eq_peaks: [f64; EQ_BARS],
     pub modal: Modal,
     pub records: Vec<Record>,
     pub export_draft: String,
@@ -221,6 +226,7 @@ impl App {
             daemon_down: false,
             options,
             palette,
+            vis: VisPalette::fallback(),
             theme_idx,
             sel: Selection::default(),
             prompt: String::new(),
@@ -233,6 +239,7 @@ impl App {
             meter_at: None,
             smooth_bands: [0.0; EQ_BARS],
             smooth_wave: [0.0; EQ_BARS],
+            eq_peaks: [0.0; EQ_BARS],
             modal: Modal::None,
             records: Vec::new(),
             export_draft: EXPORT_DEFAULT_DIR.to_string(),
@@ -441,6 +448,7 @@ impl App {
                 let prev = self.smooth_bands[i];
                 let alpha = if target_band >= prev { 0.65 } else { 0.22 };
                 self.smooth_bands[i] = prev + (target_band - prev) * alpha;
+                self.eq_peaks[i] = target_band.max(self.eq_peaks[i] - PEAK_GRAVITY);
 
                 if !self.meter.wave.is_empty() {
                     let target_wave =
@@ -456,6 +464,7 @@ impl App {
         for i in 0..EQ_BARS {
             self.smooth_bands[i] *= 0.78;
             self.smooth_wave[i] *= 0.75;
+            self.eq_peaks[i] = (self.eq_peaks[i] - PEAK_GRAVITY).max(0.0);
         }
     }
 
@@ -471,6 +480,11 @@ impl App {
             _ => 1,
         };
         h.min(7)
+    }
+
+    /// Peak-hold height for bar `i`, on the same 0..=7 scale as `eq_height`.
+    pub fn eq_peak_height(&self, i: usize) -> u8 {
+        (self.eq_peaks[i].clamp(0.0, 1.0) * 7.0).round() as u8
     }
 
     pub fn update_eq_snapshot(&mut self) {
@@ -1150,7 +1164,7 @@ fn index_of_items(items: &[OptionItem], value: &str) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_options() -> OptionsPayload {
@@ -1194,7 +1208,7 @@ mod tests {
         .unwrap()
     }
 
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         let mut app = App::new(test_options());
         app.init_selection();
         app
@@ -1431,6 +1445,66 @@ mod tests {
         let before = app.smooth_bands[2];
         app.tick_visualizer();
         assert!(app.smooth_bands[2] < before);
+    }
+
+    #[test]
+    fn eq_peaks_snap_up_to_live_levels() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![0.0; 4],
+            rms: 0.5,
+            peak: 1.0,
+        });
+        app.tick_visualizer();
+        assert!(
+            app.eq_peaks[2] > 0.9,
+            "peak should snap up to the live level"
+        );
+        assert!(app.eq_peaks.iter().all(|p| *p <= 1.0));
+    }
+
+    #[test]
+    fn eq_peaks_decay_with_gravity_when_silence() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![],
+            rms: 0.5,
+            peak: 1.0,
+        });
+        app.tick_visualizer();
+        let start = app.eq_peaks[2];
+        assert!(start > 0.9);
+        app.apply_meter(AudioMeter {
+            active: false,
+            ..Default::default()
+        });
+        for _ in 0..20 {
+            app.tick_visualizer();
+        }
+        let end = app.eq_peaks[2];
+        assert!(end < start, "peak must fall with gravity");
+        assert!(
+            (0.4..0.6).contains(&end),
+            "20 ticks at 0.025 gravity ≈ 0.5, got {end}"
+        );
+        assert!(app.eq_peaks.iter().all(|p| *p >= 0.0));
+    }
+
+    #[test]
+    fn eq_peak_height_maps_peaks_to_the_0_to_7_range() {
+        let mut app = test_app();
+        app.eq_peaks[0] = 1.0;
+        app.eq_peaks[1] = 0.5;
+        app.eq_peaks[2] = 0.0;
+        assert_eq!(app.eq_peak_height(0), 7);
+        assert_eq!(app.eq_peak_height(1), 4);
+        assert_eq!(app.eq_peak_height(2), 0);
     }
 
     fn key(code: KeyCode) -> KeyEvent {
