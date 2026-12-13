@@ -8,7 +8,10 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, Modal, ToastKind, VizMode, EQ_BARS, EXPORT_DEFAULT_DIR};
+use crate::app::{
+    App, ClickTarget, HitRegion, Modal, SettingField, ToastKind, VizMode, EQ_BARS,
+    EXPORT_DEFAULT_DIR,
+};
 use crate::theme::Palette;
 
 const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -44,7 +47,8 @@ const KEYBAR_PLAYBACK: [(&str, &str); 13] = [
     ("esc", "close"),
 ];
 
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &mut App) {
+    app.hit_map.clear();
     let area = frame.area();
     if area.width < 64 || area.height < 18 {
         render_too_small(frame, area);
@@ -56,7 +60,13 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 }
 
-fn render_base(frame: &mut Frame, app: &App, area: Rect) {
+fn push_hit(hit_map: &mut Vec<HitRegion>, rect: Rect, target: ClickTarget) {
+    if rect.width > 0 && rect.height > 0 {
+        hit_map.push(HitRegion { rect, target });
+    }
+}
+
+fn render_base(frame: &mut Frame, app: &mut App, area: Rect) {
     let chunks = Layout::vertical([
         Constraint::Length(1), // header
         Constraint::Length(7), // now playing
@@ -144,7 +154,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
 // ----------------------------------------------------------- now playing
 
-fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
+fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
     let block = panel("now playing", palette);
     frame.render_widget(block, area);
@@ -152,12 +162,53 @@ fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(1); 5]).split(inner);
 
     frame.render_widget(track_line(app), rows[0]);
+    push_hit(&mut app.hit_map, rows[0], ClickTarget::TrackToggle);
+
     frame.render_widget(Paragraph::new(eq_line(app, rows[1].width as usize)), rows[1]);
+    push_hit(&mut app.hit_map, rows[1], ClickTarget::Visualizer);
+
+    let (left_label, right_label, bar_w, frac) = progress_layout(app, rows[2].width as usize);
     frame.render_widget(
-        Paragraph::new(progress_line(app, rows[2].width as usize)),
+        Paragraph::new(progress_line_with(&left_label, &right_label, bar_w, frac, palette)),
         rows[2],
     );
+    let bar_x = rows[2].x + left_label.chars().count() as u16 + 1;
+    let bar_rect = rows[2].intersection(Rect {
+        x: bar_x,
+        y: rows[2].y,
+        width: bar_w as u16,
+        height: 1,
+    });
+    push_hit(&mut app.hit_map, bar_rect, ClickTarget::ProgressBar);
+
     frame.render_widget(Paragraph::new(info_line(app)), rows[3]);
+    let vol_rect = rows[3].intersection(Rect {
+        x: rows[3].x + 4,
+        y: rows[3].y,
+        width: 10,
+        height: 1,
+    });
+    push_hit(&mut app.hit_map, vol_rect, ClickTarget::VolumeBar);
+    let loop_label = if app.status.loop_enabled { "loop on" } else { "loop off" };
+    let loop_len = loop_label.chars().count() as u16;
+    let loop_rect = rows[3].intersection(Rect {
+        x: rows[3].x + 23,
+        y: rows[3].y,
+        width: loop_len,
+        height: 1,
+    });
+    push_hit(&mut app.hit_map, loop_rect, ClickTarget::LoopToggle);
+    if matches!(app.status.state.as_str(), "playing" | "paused") {
+        let viz_len = app.viz_mode.as_str().chars().count() as u16;
+        let viz_rect = rows[3].intersection(Rect {
+            x: rows[3].x + 23 + loop_len + 4,
+            y: rows[3].y,
+            width: viz_len,
+            height: 1,
+        });
+        push_hit(&mut app.hit_map, viz_rect, ClickTarget::Visualizer);
+    }
+
     frame.render_widget(
         Paragraph::new(message_line(app)).wrap(Wrap { trim: false }),
         rows[4],
@@ -299,8 +350,7 @@ pub fn clock(seconds: f64) -> String {
     }
 }
 
-fn progress_line(app: &App, width: usize) -> Line<'static> {
-    let palette = app.palette;
+fn progress_layout(app: &App, width: usize) -> (String, String, usize, f64) {
     let (frac, left_label, right_label) = if app.status.is_generating() {
         let frac = app.status.progress.clamp(0.0, 1.0);
         (
@@ -320,6 +370,16 @@ fn progress_line(app: &App, width: usize) -> Line<'static> {
         (0.0, "--:--".to_string(), "--:--".to_string())
     };
     let bar_w = width.saturating_sub(16).max(6);
+    (left_label, right_label, bar_w, frac)
+}
+
+fn progress_line_with(
+    left_label: &str,
+    right_label: &str,
+    bar_w: usize,
+    frac: f64,
+    palette: Palette,
+) -> Line<'static> {
     let filled = ((frac * bar_w as f64).round() as usize).min(bar_w);
     let empties = bar_w - filled;
 
@@ -415,34 +475,47 @@ fn message_line(app: &App) -> Line<'static> {
 
 // --------------------------------------------------------------- session
 
-fn render_session(frame: &mut Frame, app: &App, area: Rect) {
+fn render_session(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
     let block = panel("session", palette);
     frame.render_widget(block, area);
     let inner = inner_rect(area);
     let width = inner.width as usize;
+    let hovered_field = app.hover_setting();
+    let hover_target = app.hover;
 
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    for (label, item_idx, items) in [
-        ("focus", app.sel.focus, &app.options.focus),
-        ("preset", app.sel.preset, &app.options.preset),
-        ("energy", app.sel.energy, &app.options.energy),
-        ("style", app.sel.style, &app.options.style),
-        ("vibe", app.sel.vibe, &app.options.vibe),
-    ] {
-        let value = items
-            .get(item_idx)
-            .map(|item| item.value.clone())
-            .unwrap_or_default();
-        let description = items
-            .get(item_idx)
-            .map(|item| item.description.clone())
-            .unwrap_or_default();
-        rows.push(kvp_line(label, &value, &description, palette, width));
+    struct RowSpec {
+        field: SettingField,
+        label: &'static str,
+        value: String,
+        description: String,
     }
-    rows.push(kvp_line(
-        "duration",
-        &format!(
+
+    let mut specs: Vec<RowSpec> = Vec::with_capacity(9);
+    for (field, label, item_idx, items) in [
+        (SettingField::Focus, "focus", app.sel.focus, &app.options.focus),
+        (SettingField::Preset, "preset", app.sel.preset, &app.options.preset),
+        (SettingField::Energy, "energy", app.sel.energy, &app.options.energy),
+        (SettingField::Style, "style", app.sel.style, &app.options.style),
+        (SettingField::Vibe, "vibe", app.sel.vibe, &app.options.vibe),
+    ] {
+        specs.push(RowSpec {
+            field,
+            label,
+            value: items
+                .get(item_idx)
+                .map(|item| item.value.clone())
+                .unwrap_or_default(),
+            description: items
+                .get(item_idx)
+                .map(|item| item.description.clone())
+                .unwrap_or_default(),
+        });
+    }
+    specs.push(RowSpec {
+        field: SettingField::Duration,
+        label: "duration",
+        value: format!(
             "{} minutes",
             app.options
                 .durations
@@ -450,63 +523,135 @@ fn render_session(frame: &mut Frame, app: &App, area: Rect) {
                 .copied()
                 .unwrap_or(0)
         ),
-        "",
-        palette,
-        width,
-    ));
-
-    // prompt row: editable draft while editing, committed text otherwise
-    let prompt_label = Span::styled(format!("{:<9}", "prompt"), Style::new().fg(palette.desc));
-    if app.editing {
-        let mut spans = vec![prompt_label];
-        spans.extend(input_spans(&app.prompt_draft, app.cursor, palette));
-        rows.push(Line::from(spans));
-    } else {
-        let text = if app.prompt.is_empty() {
+        description: String::new(),
+    });
+    specs.push(RowSpec {
+        field: SettingField::Prompt,
+        label: "prompt",
+        value: if app.prompt.is_empty() {
             "(auto from presets)".to_string()
         } else {
             app.prompt.clone()
-        };
-        rows.push(kvp_line("prompt", &text, "", palette, width));
-    }
-    rows.push(kvp_line(
-        "mode",
-        app.vocal_mode.as_str(),
-        if app.vocal_mode == crate::app::VocalMode::Instrumental {
-            "avoid vocals"
-        } else {
-            "vocals allowed"
         },
-        palette,
-        width,
-    ));
+        description: String::new(),
+    });
+    specs.push(RowSpec {
+        field: SettingField::VocalMode,
+        label: "mode",
+        value: app.vocal_mode.as_str().to_string(),
+        description: if app.vocal_mode == crate::app::VocalMode::Instrumental {
+            "avoid vocals".to_string()
+        } else {
+            "vocals allowed".to_string()
+        },
+    });
     if let Some(theme) = app.options.themes.get(app.theme_idx) {
+        specs.push(RowSpec {
+            field: SettingField::Theme,
+            label: "theme",
+            value: theme.name.clone(),
+            description: theme.description.clone(),
+        });
+    }
+
+    let max_rows = inner.height as usize;
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(specs.len().min(max_rows));
+    for (idx, spec) in specs.into_iter().take(max_rows).enumerate() {
+        let row_rect = Rect {
+            x: inner.x,
+            y: inner.y + idx as u16,
+            width: inner.width,
+            height: 1,
+        };
+        push_hit(&mut app.hit_map, row_rect, ClickTarget::Setting(spec.field));
+
+        let is_hovered = hovered_field == Some(spec.field);
+        if spec.field == SettingField::Prompt && app.editing {
+            let prompt_label =
+                Span::styled(format!("{:<9}", "prompt"), Style::new().fg(palette.accent));
+            let mut spans = vec![prompt_label];
+            spans.extend(input_spans(&app.prompt_draft, app.cursor, palette));
+            rows.push(Line::from(spans));
+            continue;
+        }
+
+        if spec.field != SettingField::Prompt && is_hovered {
+            let val_len = spec.value.chars().count() as u16;
+            let prev_rect = row_rect.intersection(Rect {
+                x: row_rect.x + 9,
+                y: row_rect.y,
+                width: 2,
+                height: 1,
+            });
+            let next_rect = row_rect.intersection(Rect {
+                x: row_rect.x + 11 + val_len,
+                y: row_rect.y,
+                width: 2,
+                height: 1,
+            });
+            push_hit(&mut app.hit_map, prev_rect, ClickTarget::SettingPrev(spec.field));
+            push_hit(&mut app.hit_map, next_rect, ClickTarget::SettingNext(spec.field));
+        }
+
         rows.push(kvp_line(
-            "theme",
-            &theme.name,
-            &theme.description,
+            spec.label,
+            &spec.value,
+            &spec.description,
             palette,
             width,
+            is_hovered && spec.field != SettingField::Prompt,
+            hover_target == Some(ClickTarget::SettingPrev(spec.field)),
+            hover_target == Some(ClickTarget::SettingNext(spec.field)),
+            is_hovered && spec.field == SettingField::Prompt,
         ));
     }
 
-    let visible: Vec<Line<'static>> = rows.into_iter().take(inner.height as usize).collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+    frame.render_widget(Paragraph::new(rows), inner);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kvp_line(
     label: &str,
     value: &str,
     description: &str,
     palette: Palette,
     width: usize,
+    show_stepper: bool,
+    prev_hot: bool,
+    next_hot: bool,
+    prompt_hovered: bool,
 ) -> Line<'static> {
-    let value_len = value.chars().count();
-    let desc_budget = width.saturating_sub(9 + value_len + 3);
-    let mut spans = vec![
-        Span::styled(format!("{label:<9}"), Style::new().fg(palette.desc)),
-        Span::styled(value.to_string(), Style::new().fg(palette.value)),
-    ];
+    let label_style = if show_stepper || prompt_hovered {
+        Style::new().fg(palette.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(palette.desc)
+    };
+    let value_style = if show_stepper || prompt_hovered {
+        Style::new().fg(palette.value).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(palette.value)
+    };
+    let mut spans = vec![Span::styled(format!("{label:<9}"), label_style)];
+    let mut used = 9 + value.chars().count();
+    if show_stepper {
+        spans.push(Span::styled(
+            "‹ ",
+            Style::new()
+                .fg(if prev_hot { palette.value } else { palette.accent })
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(value.to_string(), value_style));
+        spans.push(Span::styled(
+            " ›",
+            Style::new()
+                .fg(if next_hot { palette.value } else { palette.accent })
+                .add_modifier(Modifier::BOLD),
+        ));
+        used += 4;
+    } else {
+        spans.push(Span::styled(value.to_string(), value_style));
+    }
+    let desc_budget = width.saturating_sub(used + 3);
     if !description.is_empty() && desc_budget > 1 {
         spans.push(Span::styled(
             format!(" — {}", truncate(description, desc_budget.saturating_sub(3))),
@@ -545,7 +690,7 @@ fn input_spans(draft: &str, cursor: usize, palette: Palette) -> Vec<Span<'static
 
 // ---------------------------------------------------------------- recent
 
-fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
+fn render_recent(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
     let block = panel("recent", palette);
     frame.render_widget(block, area);
@@ -553,18 +698,44 @@ fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
     let height = inner.height as usize;
 
     let mut rows: Vec<Line<'static>> = Vec::new();
-    for record in app.records.iter().take(height) {
+    for (idx, record) in app.records.iter().take(height).enumerate() {
+        let row_rect = Rect {
+            x: inner.x,
+            y: inner.y + idx as u16,
+            width: inner.width,
+            height: 1,
+        };
+        push_hit(&mut app.hit_map, row_rect, ClickTarget::RecentSession(idx));
+        let hovered = app.hover == Some(ClickTarget::RecentSession(idx));
+
         let active = app
             .status
             .active_session_id
             .as_deref()
             .is_some_and(|id| id == record.session_id);
-        let marker = if active { "▶ " } else { "  " };
+        let marker = if active {
+            "▶ "
+        } else if hovered {
+            "▸ "
+        } else {
+            "  "
+        };
         let star = if record.favorite { "★ " } else { "  " };
+        let id_style = if hovered {
+            Style::new().fg(palette.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(palette.value)
+        };
         rows.push(Line::from(vec![
             Span::styled(
                 marker.to_string(),
-                Style::new().fg(if active { palette.ok } else { palette.desc }),
+                Style::new().fg(if active {
+                    palette.ok
+                } else if hovered {
+                    palette.accent
+                } else {
+                    palette.desc
+                }),
             ),
             Span::styled(
                 star.to_string(),
@@ -574,10 +745,10 @@ fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
                     palette.desc
                 }),
             ),
-            Span::styled(record.short_id(), Style::new().fg(palette.value)),
+            Span::styled(record.short_id(), id_style),
             Span::styled(
                 format!(" {} · {}m", record.preset, record.minutes()),
-                Style::new().fg(palette.desc),
+                Style::new().fg(if hovered { palette.value } else { palette.desc }),
             ),
         ]));
     }
@@ -617,48 +788,78 @@ fn render_toast_line(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_keybar(frame: &mut Frame, app: &App, area: Rect) {
-    let palette = app.palette;
+fn render_keybar(frame: &mut Frame, app: &mut App, area: Rect) {
     let rows = Layout::vertical([Constraint::Length(1); 2]).split(area);
-    frame.render_widget(
-        Paragraph::new(truncate_line(
-            keybar_line(&KEYBAR_SETUP, palette),
-            rows[0].width as usize,
-        )),
-        rows[0],
-    );
-    frame.render_widget(
-        Paragraph::new(truncate_line(
-            keybar_line(&KEYBAR_PLAYBACK, palette),
-            rows[1].width as usize,
-        )),
-        rows[1],
-    );
+    render_keybar_row(frame, app, rows[0], &KEYBAR_SETUP);
+    render_keybar_row(frame, app, rows[1], &KEYBAR_PLAYBACK);
 }
 
-fn keybar_line(pairs: &[(&str, &str)], palette: Palette) -> Line<'static> {
+fn key_action_char(key: &str) -> Option<char> {
+    if key == "space" {
+        return Some(' ');
+    }
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
+fn render_keybar_row(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    pairs: &[(&str, &str)],
+) {
+    let palette = app.palette;
     let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut col = area.x;
+    let right_edge = area.x + area.width;
+
     for (i, (key, label)) in pairs.iter().enumerate() {
         if i > 0 {
+            col += 3;
             spans.push(Span::styled(" · ", Style::new().fg(palette.label)));
         }
+        let action = key_action_char(key);
+        let pill_w = (key.chars().count() + 1 + label.chars().count()) as u16;
+        if let Some(ch) = action {
+            if col < right_edge {
+                push_hit(
+                    &mut app.hit_map,
+                    Rect {
+                        x: col,
+                        y: area.y,
+                        width: pill_w.min(right_edge - col),
+                        height: 1,
+                    },
+                    ClickTarget::KeyAction(ch),
+                );
+            }
+        }
+        let hovered = action.is_some_and(|ch| app.hover == Some(ClickTarget::KeyAction(ch)));
         spans.push(Span::styled(
             (*key).to_string(),
             Style::new()
-                .fg(palette.accent)
+                .fg(if hovered { palette.value } else { palette.accent })
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {label}"),
-            Style::new().fg(palette.desc),
+            Style::new().fg(if hovered { palette.accent } else { palette.desc }),
         ));
+        col += pill_w;
     }
-    Line::from(spans)
+
+    frame.render_widget(
+        Paragraph::new(truncate_line(Line::from(spans), area.width as usize)),
+        area,
+    );
 }
 
 // ---------------------------------------------------------------- modals
 
-fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
+fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
     let (title, lines, hint) = match app.modal {
         Modal::Guide { scroll } => {
@@ -667,18 +868,18 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             (
                 "option guide".to_string(),
                 visible,
-                "↑/↓ scroll · esc close".to_string(),
+                "↑/↓ scroll · click outside close".to_string(),
             )
         }
         Modal::History { rerun } => (
             if rerun { "rerun a saved session" } else { "play a saved session" }.to_string(),
             history_lines(app, rerun),
-            "number picks · esc cancels".to_string(),
+            "click or number picks · esc cancels".to_string(),
         ),
         Modal::RerunDuration { record } => (
             "rerun duration".to_string(),
             rerun_duration_lines(app, record),
-            "enter = longer rerun · number chooses · esc cancels".to_string(),
+            "click or number chooses · enter = longer · esc cancels".to_string(),
         ),
         Modal::Export => (
             "export session".to_string(),
@@ -698,6 +899,8 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
         width,
         height,
     };
+    push_hit(&mut app.hit_map, area, ClickTarget::ModalBackdrop);
+    push_hit(&mut app.hit_map, modal_area, ClickTarget::ModalBody);
     frame.render_widget(Clear, modal_area);
 
     let block = Block::new()
@@ -714,6 +917,41 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
 
     let inner = inner_rect(modal_area);
     let body_height = inner.height.saturating_sub(1) as usize;
+    match app.modal {
+        Modal::History { .. } => {
+            let visible_count = app.records.len().min(9).min(body_height);
+            for idx in 0..visible_count {
+                push_hit(
+                    &mut app.hit_map,
+                    Rect {
+                        x: inner.x,
+                        y: inner.y + idx as u16,
+                        width: inner.width,
+                        height: 1,
+                    },
+                    ClickTarget::ModalHistoryRow(idx),
+                );
+            }
+        }
+        Modal::RerunDuration { .. } => {
+            for (idx, &minutes) in app.options.durations.iter().enumerate() {
+                let row = idx + 2;
+                if row < body_height {
+                    push_hit(
+                        &mut app.hit_map,
+                        Rect {
+                            x: inner.x,
+                            y: inner.y + row as u16,
+                            width: inner.width,
+                            height: 1,
+                        },
+                        ClickTarget::ModalRerunDuration(minutes),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
     let body: Vec<Line<'static>> = lines.into_iter().take(body_height).collect();
     frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
 

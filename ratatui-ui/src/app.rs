@@ -3,7 +3,8 @@
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 use serde_json::{json, Value};
 
 use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, Status};
@@ -108,6 +109,43 @@ pub enum InMsg {
     Idle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingField {
+    Focus,
+    Preset,
+    Energy,
+    Style,
+    Vibe,
+    Duration,
+    Prompt,
+    VocalMode,
+    Theme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickTarget {
+    Setting(SettingField),
+    SettingPrev(SettingField),
+    SettingNext(SettingField),
+    Visualizer,
+    ProgressBar,
+    VolumeBar,
+    LoopToggle,
+    TrackToggle,
+    RecentSession(usize),
+    KeyAction(char),
+    ModalBackdrop,
+    ModalBody,
+    ModalHistoryRow(usize),
+    ModalRerunDuration(i32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub target: ClickTarget,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Selection {
     pub focus: usize,
@@ -145,6 +183,8 @@ pub struct App {
     pub should_quit: bool,
     pub t0: std::time::Instant,
     pub eq_snapshot: [u8; EQ_BARS],
+    pub hit_map: Vec<HitRegion>,
+    pub hover: Option<ClickTarget>,
     last_state: String,
 }
 
@@ -187,6 +227,8 @@ impl App {
             should_quit: false,
             t0: std::time::Instant::now(),
             eq_snapshot: [1; EQ_BARS],
+            hit_map: Vec::new(),
+            hover: None,
             last_state: String::new(),
         }
     }
@@ -219,12 +261,63 @@ impl App {
     }
 
     pub fn cycle_theme(&mut self) {
+        self.cycle_theme_step(1);
+    }
+
+    pub fn cycle_theme_step(&mut self, delta: i32) {
         if self.options.themes.is_empty() {
             return;
         }
-        self.theme_idx = (self.theme_idx + 1) % self.options.themes.len();
+        self.theme_idx = Self::cycle_idx(self.options.themes.len(), self.theme_idx, delta);
         self.palette = Palette::from_spec(&self.options.themes[self.theme_idx]);
         self.toast(format!("theme: {}", self.theme_name()), ToastKind::Info);
+    }
+
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<HitRegion> {
+        let pos = Position::new(col, row);
+        self.hit_map
+            .iter()
+            .rev()
+            .find(|region| region.rect.contains(pos))
+            .copied()
+    }
+
+    pub fn hover_setting(&self) -> Option<SettingField> {
+        match self.hover {
+            Some(ClickTarget::Setting(f))
+            | Some(ClickTarget::SettingPrev(f))
+            | Some(ClickTarget::SettingNext(f)) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub fn cycle_setting(&mut self, field: SettingField, delta: i32) {
+        match field {
+            SettingField::Focus => {
+                self.sel.focus = Self::cycle_idx(self.options.focus.len(), self.sel.focus, delta);
+            }
+            SettingField::Preset => {
+                self.sel.preset = Self::cycle_idx(self.options.preset.len(), self.sel.preset, delta);
+            }
+            SettingField::Energy => {
+                self.sel.energy = Self::cycle_idx(self.options.energy.len(), self.sel.energy, delta);
+            }
+            SettingField::Style => {
+                self.sel.style = Self::cycle_idx(self.options.style.len(), self.sel.style, delta);
+            }
+            SettingField::Vibe => {
+                self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, delta);
+            }
+            SettingField::Duration => {
+                self.sel.duration =
+                    Self::cycle_idx(self.options.durations.len(), self.sel.duration, delta);
+            }
+            SettingField::VocalMode => {
+                self.vocal_mode = self.vocal_mode.toggle();
+            }
+            SettingField::Theme => self.cycle_theme_step(delta),
+            SettingField::Prompt => self.begin_edit(),
+        }
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
@@ -488,6 +581,178 @@ impl App {
             KeyCode::Char('o') => self.open_history(tx),
             KeyCode::Char('y') => self.open_rerun(tx),
             KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
+            _ => {}
+        }
+    }
+
+    pub fn on_mouse(&mut self, mouse: MouseEvent, tx: &Sender<Command>) {
+        let hit = self.hit_test(mouse.column, mouse.row);
+        if matches!(mouse.kind, MouseEventKind::Moved) {
+            self.hover = hit.map(|region| region.target);
+            return;
+        }
+
+        if self.modal != Modal::None {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Modal::Guide { scroll } = self.modal {
+                        self.modal = Modal::Guide {
+                            scroll: scroll.saturating_sub(3),
+                        };
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Modal::Guide { scroll } = self.modal {
+                        self.modal = Modal::Guide { scroll: scroll + 3 };
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => match hit.map(|h| h.target) {
+                    Some(ClickTarget::ModalHistoryRow(idx)) => {
+                        if let Modal::History { rerun } = self.modal {
+                            if let Some(record) = self.records.get(idx).cloned() {
+                                if rerun {
+                                    self.modal = Modal::RerunDuration { record: idx };
+                                } else {
+                                    self.modal = Modal::None;
+                                    self.send(tx, Command::PlayHistory(record.session_id));
+                                }
+                            }
+                        }
+                    }
+                    Some(ClickTarget::ModalRerunDuration(minutes)) => {
+                        if let Modal::RerunDuration { record } = self.modal {
+                            if let Some(record_item) = self.records.get(record).cloned() {
+                                self.modal = Modal::None;
+                                self.send(tx, Command::Rerun(record_item.session_id, minutes));
+                            }
+                        }
+                    }
+                    Some(ClickTarget::ModalBody) => {}
+                    _ => {
+                        self.modal = Modal::None;
+                    }
+                },
+                _ => {}
+            }
+            return;
+        }
+
+        if self.editing {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if matches!(
+                    hit.map(|h| h.target),
+                    Some(ClickTarget::Setting(SettingField::Prompt))
+                ) {
+                    return;
+                }
+                self.prompt = self.prompt_draft.clone();
+                self.editing = false;
+            } else {
+                return;
+            }
+        }
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    -1
+                } else {
+                    1
+                };
+                if let Some(region) = hit {
+                    match region.target {
+                        ClickTarget::Setting(f)
+                        | ClickTarget::SettingPrev(f)
+                        | ClickTarget::SettingNext(f)
+                            if f != SettingField::Prompt =>
+                        {
+                            self.cycle_setting(f, delta);
+                        }
+                        ClickTarget::VolumeBar => {
+                            let step = if delta < 0 { 0.1 } else { -0.1 };
+                            self.send(tx, Command::Volume(step));
+                        }
+                        ClickTarget::ProgressBar => {
+                            if self.status.duration_seconds > 0.0 && !self.status.is_generating() {
+                                let step = if delta < 0 { -10.0 } else { 10.0 };
+                                self.send(tx, Command::Seek(step));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(region) = hit {
+                    match region.target {
+                        ClickTarget::Setting(f)
+                        | ClickTarget::SettingPrev(f)
+                        | ClickTarget::SettingNext(f)
+                            if f != SettingField::Prompt =>
+                        {
+                            self.cycle_setting(f, -1);
+                        }
+                        ClickTarget::Visualizer => {
+                            self.viz_mode = self.viz_mode.toggle();
+                            self.toast(
+                                format!("visualizer: {}", self.viz_mode.as_str()),
+                                ToastKind::Info,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(region) = hit {
+                    match region.target {
+                        ClickTarget::SettingPrev(f) => self.cycle_setting(f, -1),
+                        ClickTarget::SettingNext(f) | ClickTarget::Setting(f) => {
+                            self.cycle_setting(f, 1);
+                        }
+                        ClickTarget::Visualizer => {
+                            self.viz_mode = self.viz_mode.toggle();
+                            self.toast(
+                                format!("visualizer: {}", self.viz_mode.as_str()),
+                                ToastKind::Info,
+                            );
+                        }
+                        ClickTarget::LoopToggle => self.send(tx, Command::ToggleLoop),
+                        ClickTarget::TrackToggle => self.on_space(tx),
+                        ClickTarget::VolumeBar => {
+                            let rel = (mouse.column.saturating_sub(region.rect.x) + 1) as f64;
+                            let target = (rel / (region.rect.width.max(1) as f64)).clamp(0.0, 1.0);
+                            let delta = target - self.status.volume;
+                            if delta.abs() > 0.005 {
+                                self.send(tx, Command::Volume(delta));
+                            }
+                        }
+                        ClickTarget::ProgressBar => {
+                            if self.status.duration_seconds > 0.0 && !self.status.is_generating() {
+                                let denom = region.rect.width.saturating_sub(1).max(1) as f64;
+                                let frac = (mouse.column.saturating_sub(region.rect.x) as f64
+                                    / denom)
+                                    .clamp(0.0, 1.0);
+                                let target = frac * self.status.duration_seconds;
+                                let delta = target - self.display_position();
+                                self.send(tx, Command::Seek(delta));
+                            }
+                        }
+                        ClickTarget::RecentSession(idx) => {
+                            if let Some(record) = self.records.get(idx).cloned() {
+                                self.send(tx, Command::PlayHistory(record.session_id));
+                            }
+                        }
+                        ClickTarget::KeyAction(ch) => {
+                            self.on_key(KeyEvent::from(KeyCode::Char(ch)), tx);
+                        }
+                        ClickTarget::ModalBackdrop
+                        | ClickTarget::ModalBody
+                        | ClickTarget::ModalHistoryRow(_)
+                        | ClickTarget::ModalRerunDuration(_) => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1009,5 +1274,129 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
+    }
+
+    fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn render_for_test(app: &mut App) {
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::render(frame, app)).unwrap();
+    }
+
+    fn region_center(app: &App, target: ClickTarget) -> (u16, u16) {
+        let region = app
+            .hit_map
+            .iter()
+            .rev()
+            .find(|r| r.target == target)
+            .unwrap_or_else(|| panic!("missing hit region for {target:?}"));
+        (region.rect.x, region.rect.y)
+    }
+
+    #[test]
+    fn mouse_cycles_settings_on_left_right_and_scroll() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+
+        let (px, py) = region_center(&app, ClickTarget::Setting(SettingField::Preset));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), px, py), &tx);
+        assert_eq!(app.options.preset[app.sel.preset].value, "neo_soul");
+
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Right), px, py), &tx);
+        assert_eq!(app.options.preset[app.sel.preset].value, "classic_lofi");
+
+        // Hovering reveals ‹ / › stepper targets cleanly
+        app.on_mouse(mouse_ev(MouseEventKind::Moved, px, py), &tx);
+        assert_eq!(app.hover_setting(), Some(SettingField::Preset));
+        render_for_test(&mut app);
+        let (prev_x, prev_y) = region_center(&app, ClickTarget::SettingPrev(SettingField::Preset));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), prev_x, prev_y), &tx);
+        assert_eq!(app.options.preset[app.sel.preset].value, "neo_soul");
+
+        let (vx, vy) = region_center(&app, ClickTarget::Setting(SettingField::Vibe));
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollDown, vx, vy), &tx);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "rainy_melancholy");
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollUp, vx, vy), &tx);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+
+        let (dx, dy) = region_center(&app, ClickTarget::Setting(SettingField::Duration));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), dx, dy), &tx);
+        assert_eq!(app.options.durations[app.sel.duration], 45);
+
+        let (mx, my) = region_center(&app, ClickTarget::Setting(SettingField::VocalMode));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), mx, my), &tx);
+        assert_eq!(app.vocal_mode, VocalMode::Vocals);
+
+        let (tx_col, tx_row) = region_center(&app, ClickTarget::Setting(SettingField::Theme));
+        app.on_mouse(
+            mouse_ev(MouseEventKind::Down(MouseButton::Left), tx_col, tx_row),
+            &tx,
+        );
+        assert_eq!(app.theme_name(), "paper");
+    }
+
+    #[test]
+    fn mouse_click_prompt_edits_and_outside_click_commits() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+
+        let (px, py) = region_center(&app, ClickTarget::Setting(SettingField::Prompt));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), px, py), &tx);
+        assert!(app.editing);
+        for c in "rain".chars() {
+            app.on_key(key(KeyCode::Char(c)), &tx);
+        }
+
+        let (mx, my) = region_center(&app, ClickTarget::Setting(SettingField::VocalMode));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), mx, my), &tx);
+        assert!(!app.editing);
+        assert_eq!(app.prompt, "rain");
+        assert_eq!(app.vocal_mode, VocalMode::Vocals);
+    }
+
+    #[test]
+    fn mouse_toggles_visualizer_plays_recent_and_handles_modals() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.records.push(Record {
+            session_id: "abc12345-6789".to_string(),
+            preset: "classic_lofi".to_string(),
+            focus: "deep_work".to_string(),
+            created_at: "2026-12-12T20:00".to_string(),
+            duration_seconds: 300,
+            ..Default::default()
+        });
+        render_for_test(&mut app);
+
+        let (vx, vy) = region_center(&app, ClickTarget::Visualizer);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), vx, vy), &tx);
+        assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+
+        let (rx_col, rx_row) = region_center(&app, ClickTarget::RecentSession(0));
+        app.on_mouse(
+            mouse_ev(MouseEventKind::Down(MouseButton::Left), rx_col, rx_row),
+            &tx,
+        );
+        match rx.try_recv().unwrap() {
+            Command::PlayHistory(id) => assert_eq!(id, "abc12345-6789"),
+            other => panic!("expected PlayHistory, got {other:?}"),
+        }
+
+        app.modal = Modal::Guide { scroll: 0 };
+        render_for_test(&mut app);
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 50, 15), &tx);
+        assert_eq!(app.modal, Modal::Guide { scroll: 3 });
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), 0, 0), &tx);
+        assert_eq!(app.modal, Modal::None);
     }
 }

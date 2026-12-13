@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -182,14 +182,14 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         original(info);
     }));
 }
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
 }
 
 fn status_loop(api: Api, tx: Sender<InMsg>, stop: Arc<AtomicBool>) {
@@ -371,13 +371,17 @@ fn run(
 
         let poll_ms = if app.status.state == "playing" { 40 } else { 50 };
         if event::poll(Duration::from_millis(poll_ms))? {
-            if let Event::Key(key) = event::read()? {
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            match event::read()? {
+                Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                     app.on_key(key, &cmd_tx);
                 }
+                Event::Mouse(mouse) => {
+                    app.on_mouse(mouse, &cmd_tx);
+                }
+                _ => {}
             }
         }
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        terminal.draw(|frame| ui::render(frame, &mut app))?;
         if app.should_quit {
             break;
         }
@@ -414,7 +418,7 @@ fn main() -> ExitCode {
         eprintln!("lofi-ui: cannot enter raw mode: {err}");
         return ExitCode::FAILURE;
     }
-    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+    if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
         let _ = disable_raw_mode();
         eprintln!("lofi-ui: cannot enter alternate screen: {err}");
         return ExitCode::FAILURE;
