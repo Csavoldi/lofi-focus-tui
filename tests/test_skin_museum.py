@@ -406,7 +406,7 @@ def test_parse_museum_url_accepts_supported_patterns() -> None:
 
     for bad in (
         "https://evil.example/x.wsz",
-        f"https://skins.webamp.org/skin/not-an-md5/x.wsz",
+        "https://skins.webamp.org/skin/not-an-md5/x.wsz",
         f"http://r2.webampskins.org/skins/{MD5_A}.wsz",
         f"https://r2.webampskins.org/skins/{MD5_A}.zip",
     ):

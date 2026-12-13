@@ -29,7 +29,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -310,7 +310,11 @@ class MuseumClient:
         errors = payload.get("errors")
         if errors:
             first = errors[0]
-            message = first.get("message", "unknown error") if isinstance(first, dict) else str(first)
+            message = (
+                first.get("message", "unknown error")
+                if isinstance(first, dict)
+                else str(first)
+            )
             raise MuseumError(f"museum API error: {message}")
         data = payload.get("data")
         if not isinstance(data, dict):
