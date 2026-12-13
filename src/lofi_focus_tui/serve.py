@@ -18,6 +18,8 @@ GET  /meter              live playback FFT spectrum & oscilloscope trace
 GET  /skins              available skins and the active skin id
 POST /skins/select       body: ``{"skin_id": str}``
 POST /skins/import       body: ``{"path": str}`` — archive a user-supplied .wsz
+GET  /skins/museum       museum search: ``?q=<query>&limit=20`` (NSFW hidden by default)
+POST /skins/install      body: ``{"md5": str}`` or ``{"url": str}``, optional ``"select": true``
 POST /session/start      body: ``SessionRequest`` fields (queues next if playing)
 POST /session/next       promote queued session to immediate playback
 POST /session/pause      pause playback
@@ -68,6 +70,12 @@ from lofi_focus_tui.options import (
 )
 from lofi_focus_tui.runtime import build_session_manager
 from lofi_focus_tui.skins.manager import SkinError, SkinManager
+from lofi_focus_tui.skins.museum import (
+    MD5_RE,
+    MuseumClient,
+    MuseumError,
+    parse_museum_url,
+)
 from lofi_focus_tui.tui.themes import DEFAULT_THEME, THEMES
 from lofi_focus_tui.tui.widgets import DURATIONS
 
@@ -140,6 +148,7 @@ class ServeHandler(BaseHTTPRequestHandler):
     server_version = "lofi-serve/0.1"
     manager: Any = None  # injected by create_server
     skins: SkinManager | None = None  # injected by create_server
+    museum: MuseumClient | None = None  # injected by create_server
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if os.environ.get("LOFI_SERVE_DEBUG"):
@@ -193,6 +202,8 @@ class ServeHandler(BaseHTTPRequestHandler):
                 self._ok(meter=meter)
             elif url.path == "/skins":
                 self._skins()
+            elif url.path == "/skins/museum":
+                self._skins_museum(parse_qs(url.query))
             elif url.path == "/options":
                 self._ok(options=options_payload())
             elif url.path == "/history":
@@ -233,6 +244,7 @@ class ServeHandler(BaseHTTPRequestHandler):
                 "/export": self._export,
                 "/skins/select": self._skins_select,
                 "/skins/import": self._skins_import,
+                "/skins/install": self._skins_install,
                 "/shutdown": self._shutdown,
             }
             route = routes.get(url.path)
@@ -380,6 +392,48 @@ class ServeHandler(BaseHTTPRequestHandler):
             raise ServeError(str(exc))
         self._send_json({"ok": True, "skin": entry.to_json()})
 
+    def _skins_museum(self, query: dict[str, list[str]]) -> None:
+        museum = self._require_museum()
+        search = str((query.get("q") or [""])[0]).strip()
+        if not search:
+            raise ServeError("q is required")
+        limit = _clamp_int(str((query.get("limit") or ["20"])[0]), 1, 100, 20)
+        try:
+            hits = museum.search(search, limit=limit)
+        except MuseumError as exc:
+            raise ServeError(str(exc), 502) from exc
+        self._ok(items=[hit.to_json() for hit in hits])
+
+    def _skins_install(self) -> None:
+        museum = self._require_museum()
+        skins = self._require_skins()
+        body = self._body()
+        md5 = str(body.get("md5", "")).strip()
+        url = str(body.get("url", "")).strip()
+        if not md5 and not url:
+            raise ServeError("md5 or url is required")
+        if md5 and not MD5_RE.fullmatch(md5):
+            raise ServeError("md5 must be 32 hexadecimal characters")
+        if url:
+            try:
+                parse_museum_url(url)
+            except MuseumError as exc:
+                raise ServeError(str(exc)) from exc
+        try:
+            entry = museum.install(md5) if md5 else museum.install_url(url)
+        except MuseumError as exc:
+            raise ServeError(str(exc), 502) from exc
+        if body.get("select"):
+            entry = skins.select(entry.id)
+        self._send_json(
+            {"ok": True, "skin": entry.to_json(), "active_skin_id": skins.active_skin_id}
+        )
+
+    def _require_museum(self) -> MuseumClient:
+        if self.museum is None:
+            raise ServeError("museum is not available", 503)
+        return self.museum
+
     def _require_skins(self) -> SkinManager:
         if self.skins is None:
             raise ServeError("skins are not available", 503)
@@ -406,11 +460,12 @@ def create_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     skins: SkinManager | None = None,
+    museum: MuseumClient | None = None,
 ) -> ThreadingHTTPServer:
     handler = type(
         "BoundServeHandler",
         (ServeHandler,),
-        {"manager": manager, "skins": skins},
+        {"manager": manager, "skins": skins, "museum": museum},
     )
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -438,8 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
     manager = build_session_manager(config)
     skins = SkinManager(theme_name=config.theme)
+    museum = MuseumClient(skins, allow_nsfw=config.ui.show_nsfw)
     try:
-        server = create_server(manager, args.host, args.port, skins=skins)
+        server = create_server(manager, args.host, args.port, skins=skins, museum=museum)
     except OSError as exc:
         print(f"lofi-serve: cannot bind {args.host}:{args.port}: {exc}", flush=True)
         return 1
@@ -456,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         manager.shutdown()
         server.server_close()
+        museum.close()
     return 0
 
 

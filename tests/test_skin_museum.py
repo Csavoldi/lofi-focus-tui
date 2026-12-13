@@ -11,12 +11,22 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import threading
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
 import httpx
 import pytest
 
+from lofi_focus_tui.audio.output import OutputManager
+from lofi_focus_tui.audio.playback import PlaybackManager
+from lofi_focus_tui.audio.player import NullPlayer
+from lofi_focus_tui.backend.session_manager import SessionManager
+from lofi_focus_tui.generation.mock import MockModelAdapter
+from lofi_focus_tui.history import HistoryStore
+from lofi_focus_tui.serve import create_server
 from lofi_focus_tui.skins.manager import SkinManager
 from lofi_focus_tui.skins.museum import (
     API_URL,
@@ -500,3 +510,219 @@ def test_download_refuses_redirects_outside_the_rules(tmp_path: Path) -> None:
 
     run("https://evil.example/x.wsz")  # off allow-list
     run(f"http://r2.webampskins.org/skins/{digest}.wsz")  # scheme downgrade
+
+# --- serve endpoints (Task 8) -----------------------------------------------------
+
+
+@pytest.fixture()
+def museum_daemon(tmp_path):
+    """Start a real lofi-serve daemon wired to a MockTransport museum client."""
+    running = []
+
+    def start(handler, **client_kwargs):
+        session_manager = SessionManager(
+            model=MockModelAdapter(),
+            render_seconds_limit=3,
+            playback=PlaybackManager(player=NullPlayer()),
+            output_manager=OutputManager(tmp_path / "outputs"),
+            history_store=HistoryStore(tmp_path / "history.jsonl"),
+        )
+        skins = SkinManager(
+            config_dir=tmp_path / "config",
+            cache_dir=tmp_path / "cache",
+            state_store=UiStateStore(tmp_path / "state.json"),
+        )
+        museum = MuseumClient(
+            skins, transport=httpx.MockTransport(handler), **client_kwargs
+        )
+        server = create_server(session_manager, port=0, skins=skins, museum=museum)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        host, port = server.server_address[:2]
+        running.append((server, thread, session_manager))
+        return f"http://{host}:{port}", skins
+
+    yield start
+    for server, thread, session_manager in running:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        session_manager.shutdown()
+
+
+def http_get(base: str, path: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(base + path, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def http_post(base: str, path: str, body: dict) -> tuple[int, dict]:
+    data = json.dumps(body).encode()
+    request = urllib.request.Request(
+        base + path, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def _install_handler(blob: bytes, digest: str, filename: str = "Alpha.wsz"):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == API_URL:
+            return json_response(
+                {
+                    "fetch_skin_by_md5": {
+                        "md5": digest,
+                        "filename": filename,
+                        "average_color": "#123456",
+                        "download_url": f"{R2}/skins/{digest}.wsz",
+                        "screenshot_url": f"{R2}/screenshots/{digest}.png",
+                    }
+                }
+            )
+        assert str(request.url) == f"{R2}/skins/{digest}.wsz"
+        return httpx.Response(200, content=blob)
+
+    return handler
+
+
+def test_museum_search_endpoint_returns_sanitized_items(tmp_path, museum_daemon):
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["variables"] == {"query": "base", "first": 2, "nsfw": False}
+        return json_response(
+            {"search_classic_skins": [hit(MD5_A, average_color="#aabbcc"), hit(MD5_B, nsfw=True)]}
+        )
+
+    base, _skins = museum_daemon(handler)
+    status, payload = http_get(base, "/skins/museum?q=base&limit=2")
+    assert status == 200
+    assert payload["ok"] is True
+    assert [item["md5"] for item in payload["items"]] == [MD5_A]  # nsfw dropped
+    assert set(payload["items"][0]) == {
+        "md5",
+        "name",
+        "average_color",
+        "screenshot_url",
+        "installed",
+    }
+    assert payload["items"][0]["name"] == "Alpha"
+    assert payload["items"][0]["installed"] is False
+
+
+def test_museum_search_endpoint_requires_query(tmp_path, museum_daemon):
+    def handler(request):
+        raise AssertionError("no network call when q is missing")
+
+    base, _skins = museum_daemon(handler)
+    status, payload = http_get(base, "/skins/museum")
+    assert status == 400
+    assert payload["ok"] is False
+    assert "q" in payload["error"]
+
+
+def test_museum_install_endpoint_by_md5(tmp_path, museum_daemon):
+    blob = skin_blob()
+    digest = md5_of(blob)
+    base, skins = museum_daemon(_install_handler(blob, digest))
+
+    status, payload = http_post(base, "/skins/install", {"md5": digest})
+    assert status == 200
+    assert payload["ok"] is True
+    assert payload["skin"]["id"] == f"wsz:{digest}"
+    assert payload["skin"]["source"] == "museum"
+    assert (skins.cache_skins_dir / f"{digest}.wsz").read_bytes() == blob
+
+    _, listing = http_get(base, "/skins")
+    assert f"wsz:{digest}" in [item["id"] for item in listing["skins"]]
+
+
+def test_museum_install_endpoint_selects_when_asked(tmp_path, museum_daemon):
+    blob = skin_blob()
+    digest = md5_of(blob)
+    base, skins = museum_daemon(_install_handler(blob, digest))
+
+    status, payload = http_post(base, "/skins/install", {"md5": digest, "select": True})
+    assert status == 200
+    assert payload["active_skin_id"] == f"wsz:{digest}"
+    assert skins.active_skin_id == f"wsz:{digest}"
+
+
+def test_museum_install_endpoint_by_url(tmp_path, museum_daemon):
+    blob = skin_blob()
+    digest = md5_of(blob)
+    base, _skins = museum_daemon(_install_handler(blob, digest))
+
+    status, payload = http_post(
+        base, "/skins/install", {"url": f"https://skins.webamp.org/skin/{digest}/Alpha.wsz"}
+    )
+    assert status == 200
+    assert payload["skin"]["id"] == f"wsz:{digest}"
+
+
+def test_museum_install_endpoint_error_mapping(tmp_path, museum_daemon):
+    impostor = make_wsz({"VisColor.txt": b"0,1,2\n"})
+
+    def handler(request):
+        if str(request.url) == API_URL:
+            return json_response(
+                {
+                    "fetch_skin_by_md5": {
+                        "md5": MD5_A,
+                        "filename": "X.wsz",
+                        "download_url": f"{R2}/skins/{MD5_A}.wsz",
+                    }
+                }
+            )
+        return httpx.Response(200, content=impostor)
+
+    base, _skins = museum_daemon(handler)
+
+    status, _payload = http_post(base, "/skins/install", {})
+    assert status == 400  # neither md5 nor url
+    status, _payload = http_post(base, "/skins/install", {"md5": "nope"})
+    assert status == 400  # malformed md5, rejected before any network call
+    status, _payload = http_post(base, "/skins/install", {"url": "https://evil.example/x.wsz"})
+    assert status == 400  # off allow-list
+    status, payload = http_post(base, "/skins/install", {"md5": MD5_A})
+    assert status == 502  # downloaded, but md5 did not verify
+    assert payload["ok"] is False
+
+
+def test_museum_endpoints_require_wired_client(tmp_path):
+    session_manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    skins = SkinManager(
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        state_store=UiStateStore(tmp_path / "state.json"),
+    )
+    server = create_server(session_manager, port=0, skins=skins)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    base = f"http://{host}:{port}"
+    try:
+        status, payload = http_get(base, "/skins/museum?q=x")
+        assert status == 503
+        assert payload["ok"] is False
+        status, _payload = http_post(base, "/skins/install", {"md5": MD5_A})
+        assert status == 503
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        session_manager.shutdown()
