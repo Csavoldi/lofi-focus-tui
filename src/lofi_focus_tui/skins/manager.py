@@ -16,6 +16,7 @@ resolves degrades to the built-in theme instead of crashing.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from dataclasses import dataclass
@@ -116,8 +117,19 @@ class SkinManager:
         seen: set[str] = set()
         entries = self._builtin_entries()
         entries.extend(self._scan_dir(self.config_skins_dir, seen))
-        entries.extend(self._scan_dir(self.cache_skins_dir, seen))
+        entries.extend(self._scan_dir(self.cache_skins_dir, seen, self._cache_index()))
         return entries
+
+    def _cache_index(self) -> dict[str, dict[str, Any]]:
+        """Museum install metadata (``index.json``) written by skins.museum."""
+        path = self.cache_skins_dir / "index.json"
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {key: value for key, value in raw.items() if isinstance(value, dict)}
 
     def get(self, skin_id: str) -> SkinEntry | None:
         for entry in self.skins():
@@ -146,7 +158,12 @@ class SkinManager:
             )
         return entries
 
-    def _scan_dir(self, directory: Path, seen: set[str]) -> list[SkinEntry]:
+    def _scan_dir(
+        self,
+        directory: Path,
+        seen: set[str],
+        index: dict[str, dict[str, Any]] | None = None,
+    ) -> list[SkinEntry]:
         entries: list[SkinEntry] = []
         try:
             candidates = sorted(
@@ -158,10 +175,11 @@ class SkinManager:
             return entries  # missing or unreadable skins directory: no local skins
         for path in candidates:
             try:
-                skin_id = f"wsz:{_file_md5(path)}"
+                digest = _file_md5(path)
             except OSError as exc:
                 self.warnings.append(f"{path.name}: {exc}")
                 continue
+            skin_id = f"wsz:{digest}"
             if skin_id in seen:
                 continue
             try:
@@ -170,16 +188,31 @@ class SkinManager:
                 self.warnings.append(f"{path.name}: {exc}")
                 continue
             seen.add(skin_id)
-            entries.append(self._entry_from_archive(skin_id, path, archive))
+            meta = (index or {}).get(digest)
+            entries.append(
+                self._entry_from_archive(
+                    skin_id,
+                    path,
+                    archive,
+                    source="museum" if meta is not None else "local",
+                    name=str(meta.get("name") or path.stem) if meta else None,
+                )
+            )
         return entries
 
     def _entry_from_archive(
-        self, skin_id: str, path: Path, archive: WszArchive
+        self,
+        skin_id: str,
+        path: Path,
+        archive: WszArchive,
+        *,
+        source: SkinSource = "local",
+        name: str | None = None,
     ) -> SkinEntry:
         return SkinEntry(
             id=skin_id,
-            name=path.stem,
-            source="local",
+            name=name if name is not None else path.stem,
+            source=source,
             wsz_path=path,
             palette=build_palette(archive.pledit, archive.files, THEMES[self.theme_name]),
             vis=build_vis(archive.vis),
