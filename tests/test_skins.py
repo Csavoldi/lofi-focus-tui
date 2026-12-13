@@ -12,6 +12,15 @@ import zipfile
 import pytest
 
 from lofi_focus_tui.skins import parser
+from lofi_focus_tui.skins.palette import (
+    build_palette,
+    build_vis,
+    contrast_ratio,
+    ensure_contrast,
+    hex_of,
+    relative_luminance,
+    rgb_of,
+)
 from lofi_focus_tui.skins.parser import (
     DEFAULT_PEAK,
     DEFAULT_SCOPE,
@@ -23,6 +32,7 @@ from lofi_focus_tui.skins.parser import (
     parse_pledit,
     parse_viscolor,
 )
+from lofi_focus_tui.tui.themes import THEMES
 
 
 def make_wsz(files: dict[str, bytes]) -> bytes:
@@ -294,3 +304,180 @@ def test_load_wsz_accepts_path_input(tmp_path):
     skin = load_wsz(path)
     assert skin.source == path
     assert skin.vis.bg == (0, 1, 2)
+
+
+# --- palette: WCAG contrast -------------------------------------------------
+
+
+def test_relative_luminance_anchors():
+    assert relative_luminance((0, 0, 0)) == 0.0
+    assert relative_luminance((255, 255, 255)) == pytest.approx(1.0)
+
+
+def test_contrast_ratio_anchors():
+    assert contrast_ratio((255, 255, 255), (0, 0, 0)) == pytest.approx(21.0)
+    assert contrast_ratio((10, 20, 30), (10, 20, 30)) == pytest.approx(1.0)
+
+
+def test_hex_helpers_roundtrip():
+    assert hex_of((255, 0, 4)) == "#ff0004"
+    assert rgb_of("#FF0004") == (255, 0, 4)
+    assert rgb_of("ff0004") == (255, 0, 4)
+    assert rgb_of("nonsense") is None
+    assert rgb_of(None) is None
+
+
+def test_ensure_contrast_keeps_legible_pair_untouched():
+    fg = (232, 226, 210)
+    assert ensure_contrast(fg, (18, 18, 24)) == fg
+
+
+def test_ensure_contrast_lightens_dark_foreground_on_dark_bg():
+    out = ensure_contrast((40, 40, 40), (0, 0, 0))
+    assert out != (40, 40, 40)
+    assert contrast_ratio(out, (0, 0, 0)) >= 4.5
+
+
+def test_ensure_contrast_darkens_bright_foreground_on_bright_bg():
+    out = ensure_contrast((240, 240, 240), (255, 255, 255))
+    assert out != (240, 240, 240)
+    assert contrast_ratio(out, (255, 255, 255)) >= 4.5
+
+
+def test_ensure_contrast_identical_fg_bg_still_reachable():
+    out = ensure_contrast((128, 128, 128), (128, 128, 128))
+    assert out != (128, 128, 128)
+    assert contrast_ratio(out, (128, 128, 128)) >= 4.5
+
+
+# --- palette: pledit mapping --------------------------------------------------
+
+
+def test_palette_maps_pledit_fields():
+    pledit = parse_pledit(FULL_PLEDIT)
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    assert palette.bg == "#000000"
+    assert palette.panel_bg == "#445566"
+    assert palette.selected_bg == "#880000"
+    assert palette.value == "#ffffff"  # Normal, already legible on black
+    assert palette.accent == "#00ff00"  # Current doubles as accent + ok
+    assert palette.ok == "#00ff00"
+    assert palette.label == "dim"  # non-hex theme label kept as-is
+    assert rgb_of(palette.desc) is not None
+    assert contrast_ratio(rgb_of(palette.desc), (0, 0, 0)) >= 4.5
+
+
+def test_palette_repairs_illegible_skin_colors():
+    pledit = parse_pledit("[Text]\nNormal=0A0A0A\nCurrent=050505\nNormalBG=020202\n")
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    bg = rgb_of(palette.bg)
+    assert palette.bg == "#020202"
+    assert palette.value != "#0a0a0a"
+    assert contrast_ratio(rgb_of(palette.value), bg) >= 4.5
+    assert contrast_ratio(rgb_of(palette.accent), bg) >= 4.5
+
+
+def test_palette_info_uses_mb_fg_and_repairs_it():
+    pledit = parse_pledit(FULL_PLEDIT)
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    # MbFG #112233 is too dark on the black NormalBG; it gets lightened.
+    assert palette.info != "#112233"
+    assert contrast_ratio(rgb_of(palette.info), (0, 0, 0)) >= 4.5
+    assert palette.error == "#d46a6a"  # base theme error already legible
+
+
+def test_palette_without_skin_data_is_base_theme_unchanged():
+    base = THEMES["neon_tokyo"]
+    palette = build_palette(None, None, base)
+    assert palette.value == base.value
+    assert palette.accent == base.accent
+    assert palette.label == base.label
+    assert palette.bg is None
+    assert palette.panel_bg is None
+    assert palette.selected_bg is None
+
+
+def test_palette_empty_pledit_falls_back_to_base():
+    pledit = parse_pledit("[Text]\nFont=Verdana 8\n")
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    assert palette.value == THEMES["city_pop"].value
+    assert palette.bg is None
+
+
+def test_palette_without_normal_bg_assumes_dark_terminal():
+    pledit = parse_pledit("[Text]\nNormal=101010\nCurrent=202020\n")
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    assert palette.bg is None
+    assert palette.value != "#101010"
+    assert contrast_ratio(rgb_of(palette.value), (0, 0, 0)) >= 4.5
+
+
+# --- palette: bitmap fallback --------------------------------------------------
+
+
+def _bmp_bytes(width=275, height=116, bg=(20, 20, 25), patch=None):
+    pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (width, height), bg)
+    if patch is not None:
+        ImageDraw.Draw(img).rectangle(patch[0], fill=patch[1])
+    buffer = io.BytesIO()
+    img.save(buffer, format="BMP")
+    return buffer.getvalue()
+
+
+def test_palette_samples_main_bmp_when_pledit_missing():
+    blob = make_wsz({"MAIN.BMP": _bmp_bytes(patch=([80, 30, 179, 69], (200, 180, 120)))})
+    archive = load_wsz(blob)
+    palette = build_palette(None, archive.files, THEMES["city_pop"])
+    assert palette.bg == "#141419"  # modal color of main.bmp
+    assert rgb_of(palette.value) is not None
+    assert contrast_ratio(rgb_of(palette.value), rgb_of(palette.bg)) >= 4.5
+    assert palette.selected_bg is None
+
+
+def test_palette_bitmap_fallback_survives_corrupt_bmp():
+    archive = load_wsz(make_wsz({"main.bmp": b"definitely not a bmp"}))
+    palette = build_palette(None, archive.files, THEMES["city_pop"])
+    assert palette.bg is None
+    assert palette.value == THEMES["city_pop"].value
+
+
+# --- vis palette ---------------------------------------------------------------
+
+
+def test_build_vis_normalizes_hex_and_bottom_to_top_order():
+    colors = SkinColors(
+        bg=(1, 2, 3),
+        grid=(4, 5, 6),
+        spectrum=tuple((i, i, i) for i in range(16)),
+        scope=tuple((200 + i, 0, 0) for i in range(5)),
+        peak=(9, 9, 9),
+    )
+    vis = build_vis(colors)
+    assert vis.bg == "#010203"
+    assert vis.spectrum[0] == "#000000"  # bottom stop
+    assert vis.spectrum[15] == "#0f0f0f"
+    assert vis.scope[4] == "#cc0000"
+    assert vis.peak == "#090909"
+    payload = vis.to_json()
+    assert len(payload["spectrum"]) == 16
+    assert len(payload["scope"]) == 5
+
+
+def test_full_skin_payload_shape():
+    blob = make_wsz(
+        {
+            "VisColor.txt": FULL_VISCOLOR.encode(),
+            "Pledit.TXT": FULL_PLEDIT.encode(),
+        }
+    )
+    archive = load_wsz(blob)
+    palette = build_palette(archive.pledit, archive.files, THEMES["city_pop"])
+    vis = build_vis(archive.vis)
+    payload = {"palette": palette.to_json(), "vis": vis.to_json()}
+    assert payload["palette"]["bg"] == "#000000"
+    assert payload["palette"]["value"] == "#ffffff"
+    assert len(payload["vis"]["spectrum"]) == 16
+    assert payload["vis"]["spectrum"][0] == "#111213"  # bottom stop = file line 17
