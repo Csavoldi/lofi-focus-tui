@@ -148,6 +148,24 @@ def test_session_lifecycle_over_http(daemon):
     assert post(base, "/session/stop")["status"]["state"] == "idle"
 
 
+def test_meter_endpoint_idle_and_playing(daemon):
+    base, _ = daemon
+    idle = get(base, "/meter?bands=24&wave=48")
+    assert idle["ok"] is True
+    assert idle["meter"]["active"] is False
+    assert idle["meter"]["bands"] == []
+    assert idle["meter"]["wave"] == []
+
+    post(base, "/session/start", start_payload())
+    wait_state(base, {"playing"})
+    live = get(base, "/meter?bands=24&wave=48")
+    assert live["ok"] is True
+    assert live["meter"]["active"] is True
+    assert len(live["meter"]["bands"]) == 24
+    assert len(live["meter"]["wave"]) == 48
+    post(base, "/session/stop")
+
+
 def test_start_accepts_vibe_and_invalid_vibe_rejected(daemon):
     base, _ = daemon
     started = post(base, "/session/start", start_payload(vibe="rainy_melancholy"))

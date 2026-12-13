@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, Modal, ToastKind, EQ_BARS, EXPORT_DEFAULT_DIR};
+use crate::app::{App, Modal, ToastKind, VizMode, EQ_BARS, EXPORT_DEFAULT_DIR};
 use crate::theme::Palette;
 
 const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -28,7 +28,8 @@ const KEYBAR_SETUP: [(&str, &str); 11] = [
     ("5", "vibe"),
 ];
 
-const KEYBAR_PLAYBACK: [(&str, &str); 12] = [
+const KEYBAR_PLAYBACK: [(&str, &str); 13] = [
+    ("w", "viz"),
     ("t", "theme"),
     ("[ ]", "volume"),
     (", .", "seek"),
@@ -200,6 +201,16 @@ fn track_line(app: &App) -> Paragraph<'static> {
 }
 
 fn eq_line(app: &App, width: usize) -> Line<'static> {
+    if app.viz_mode == VizMode::Oscilloscope
+        && matches!(app.status.state.as_str(), "playing" | "paused")
+    {
+        return scope_line(
+            &app.smooth_wave,
+            width,
+            app.palette,
+            app.status.state == "paused",
+        );
+    }
     let palette = app.palette;
     let mut spans = Vec::with_capacity(width);
     for i in 0..width {
@@ -219,6 +230,59 @@ fn eq_line(app: &App, width: usize) -> Line<'static> {
             EQ_RAMP[h].to_string(),
             Style::new().fg(color),
         ));
+    }
+    Line::from(spans)
+}
+
+pub fn scope_line(samples: &[f64], width: usize, palette: Palette, paused: bool) -> Line<'static> {
+    const LEFT_DOTS: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+    const RIGHT_DOTS: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
+    let mut spans = Vec::with_capacity(width);
+    if width == 0 {
+        return Line::from(spans);
+    }
+    let sample_at = |sub: usize| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let max_sub = (width * 2).saturating_sub(1).max(1);
+        let pos = (sub as f64) * ((samples.len() - 1) as f64) / (max_sub as f64);
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(samples.len() - 1);
+        let frac = pos - (lo as f64);
+        (samples[lo] * (1.0 - frac) + samples[hi] * frac).clamp(-1.0, 1.0)
+    };
+    let row_for = |val: f64| -> usize {
+        ((1.0 - val.clamp(-1.0, 1.0)) * 1.5).round().clamp(0.0, 3.0) as usize
+    };
+    let mut prev_row = row_for(sample_at(0));
+    for col in 0..width {
+        let s_left = sample_at(col * 2);
+        let s_right = sample_at(col * 2 + 1);
+        let r_left = row_for(s_left);
+        let r_right = row_for(s_right);
+
+        let mut bits: u8 = 0;
+        for row in prev_row.min(r_left)..=prev_row.max(r_left) {
+            bits |= LEFT_DOTS[row];
+        }
+        for row in r_left.min(r_right)..=r_left.max(r_right) {
+            bits |= RIGHT_DOTS[row];
+        }
+        prev_row = r_right;
+
+        let amp = s_left.abs().max(s_right.abs());
+        let color = if paused {
+            palette.desc
+        } else if amp >= 0.65 {
+            palette.accent
+        } else if amp >= 0.25 {
+            palette.info
+        } else {
+            palette.label
+        };
+        let glyph = char::from_u32(0x2800 + bits as u32).unwrap_or('⠀');
+        spans.push(Span::styled(glyph.to_string(), Style::new().fg(color)));
     }
     Line::from(spans)
 }
@@ -310,6 +374,12 @@ fn info_line(app: &App) -> Line<'static> {
             palette.desc
         }),
     ));
+    if matches!(app.status.state.as_str(), "playing" | "paused") {
+        spans.push(Span::styled(
+            format!("    {}", app.viz_mode.as_str()),
+            Style::new().fg(palette.info),
+        ));
+    }
     if app.current_favorite() {
         spans.push(Span::styled(
             "    ★ favorited",
@@ -930,5 +1000,19 @@ mod tests {
         let view = window(&lines, 0, 3);
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].spans[0].content, "line 0");
+    }
+
+    #[test]
+    fn scope_line_renders_braille_chars_matching_width() {
+        let palette = Palette::fallback();
+        for samples in [
+            vec![0.0; 16],
+            vec![0.0, 0.9, -0.8, 0.3, -0.2, 0.5],
+        ] {
+            let line = scope_line(&samples, 20, palette, false);
+            let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(rendered.chars().count(), 20);
+            assert!(rendered.chars().all(|c| ('\u{2800}'..='\u{28FF}').contains(&c)));
+        }
     }
 }

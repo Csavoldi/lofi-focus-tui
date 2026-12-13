@@ -24,7 +24,7 @@ use crossterm::terminal::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-use api::{Api, Status};
+use api::{Api, AudioMeter, Status};
 use app::{App, Command, InMsg, ToastKind};
 
 struct Args {
@@ -205,6 +205,26 @@ fn status_loop(api: Api, tx: Sender<InMsg>, stop: Arc<AtomicBool>) {
     }
 }
 
+fn meter_loop(
+    api: Api,
+    tx: Sender<AudioMeter>,
+    stop: Arc<AtomicBool>,
+    is_playing: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        if is_playing.load(Ordering::Relaxed) {
+            if let Ok(meter) = api.meter(32, 64) {
+                if tx.send(meter).is_err() {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(45));
+        } else {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 fn run_status(result: Result<Status, String>) -> InMsg {
     match result {
         Ok(status) => InMsg::Status(Ok(status)),
@@ -287,13 +307,19 @@ fn run(
     options: api::OptionsPayload,
 ) -> io::Result<()> {
     let (status_tx, status_rx) = mpsc::channel();
+    let (meter_tx, meter_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
+    let is_playing = Arc::new(AtomicBool::new(false));
 
     let status_api = api.clone();
     let status_stop = Arc::clone(&stop);
     thread::spawn(move || status_loop(status_api, status_tx, status_stop));
+    let meter_api = api.clone();
+    let meter_stop = Arc::clone(&stop);
+    let meter_playing = Arc::clone(&is_playing);
+    thread::spawn(move || meter_loop(meter_api, meter_tx, meter_stop, meter_playing));
     let worker_api = api.clone();
     thread::spawn(move || worker_loop(worker_api, cmd_rx, out_tx));
 
@@ -305,6 +331,7 @@ fn run(
         while let Ok(message) = status_rx.try_recv() {
             match message {
                 InMsg::Status(Ok(status)) => {
+                    is_playing.store(status.state == "playing", Ordering::Relaxed);
                     app.apply_status(status);
                     if app.took_playback_transition() {
                         let _ = cmd_tx.send(Command::RefreshHistory);
@@ -314,9 +341,19 @@ fn run(
                 _ => {}
             }
         }
+        let mut latest_meter: Option<AudioMeter> = None;
+        while let Ok(meter) = meter_rx.try_recv() {
+            latest_meter = Some(meter);
+        }
+        if let Some(meter) = latest_meter {
+            app.apply_meter(meter);
+        }
         while let Ok(message) = out_rx.try_recv() {
             match message {
-                InMsg::Status(Ok(status)) => app.apply_status(status),
+                InMsg::Status(Ok(status)) => {
+                    is_playing.store(status.state == "playing", Ordering::Relaxed);
+                    app.apply_status(status);
+                }
                 InMsg::Status(Err(err)) => app.status_err(err),
                 InMsg::Records(records) => app.records = records,
                 InMsg::Toast(msg, kind) => app.toast(msg, kind),
@@ -329,9 +366,11 @@ fn run(
             }
         }
         app.expire_toasts();
+        app.tick_visualizer();
         app.update_eq_snapshot();
 
-        if event::poll(Duration::from_millis(50))? {
+        let poll_ms = if app.status.state == "playing" { 40 } else { 50 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             if let Event::Key(key) = event::read()? {
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                     app.on_key(key, &cmd_tx);

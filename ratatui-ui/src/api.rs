@@ -27,6 +27,16 @@ pub struct Status {
     pub loop_enabled: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct AudioMeter {
+    pub active: bool,
+    pub bands: Vec<f64>,
+    pub wave: Vec<f64>,
+    pub rms: f64,
+    pub peak: f64,
+}
+
 impl Status {
     pub fn connecting() -> Self {
         Self {
@@ -189,6 +199,13 @@ impl Api {
 
     pub fn status(&self) -> Result<Status, String> {
         Self::parse(self.get_value("/status")?, "status")
+    }
+
+    pub fn meter(&self, bands: usize, wave: usize) -> Result<AudioMeter, String> {
+        Self::parse(
+            self.get_value(&format!("/meter?bands={bands}&wave={wave}"))?,
+            "meter",
+        )
     }
 
     pub fn options(&self) -> Result<OptionsPayload, String> {

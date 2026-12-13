@@ -18,6 +18,7 @@ from lofi_focus_tui.audio.continuity import (
 from lofi_focus_tui.audio.normalization import crossfade, ensure_stereo, trim_edge_silence
 from lofi_focus_tui.audio.output import OutputManager
 from lofi_focus_tui.audio.playback import PlaybackManager
+from lofi_focus_tui.audio.player import inactive_meter
 from lofi_focus_tui.audio.wav import read_wav_file
 from lofi_focus_tui.backend.tasks import GenerationTask
 from lofi_focus_tui.composition import create_blueprint, create_chunk_blueprint
@@ -268,6 +269,14 @@ class SessionManager:
                 if callable(toggle):
                     toggle()
                 return self._status.model_copy(update=self._playback_status_fields())
+
+    def audio_meter(self, bands: int = 32, wave_points: int = 64) -> dict[str, object]:
+        with self._lock:
+            if self._closed or self._status.state != BackendState.PLAYING:
+                return inactive_meter()
+        clamped_bands = max(8, min(int(bands), 96))
+        clamped_wave = max(16, min(int(wave_points), 128))
+        return self.playback.meter(bands=clamped_bands, wave_points=clamped_wave)
 
     def toggle_favorite(self, session_id: str | None = None) -> tuple[bool, BackendStatus]:
         self._ensure_open()

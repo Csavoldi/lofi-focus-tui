@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pydantic import ValidationError
 
+from lofi_focus_tui.audio.player import inactive_meter
 from lofi_focus_tui.config import load_config
 from lofi_focus_tui.domain import SessionRequest
 from lofi_focus_tui.options import (
@@ -166,6 +167,16 @@ class ServeHandler(BaseHTTPRequestHandler):
                 self._ok()
             elif url.path == "/status":
                 self._status_response(self.manager.health())
+            elif url.path == "/meter":
+                query = parse_qs(url.query)
+                bands = _clamp_int(query.get("bands", ["32"])[0], 8, 96, 32)
+                wave = _clamp_int(query.get("wave", ["64"])[0], 16, 128, 64)
+                meter = (
+                    self.manager.audio_meter(bands=bands, wave_points=wave)
+                    if hasattr(self.manager, "audio_meter")
+                    else inactive_meter()
+                )
+                self._ok(meter=meter)
             elif url.path == "/options":
                 self._ok(options=options_payload())
             elif url.path == "/history":
@@ -292,10 +303,14 @@ class ServeHandler(BaseHTTPRequestHandler):
 
 
 def _clamp_limit(raw: str) -> int:
+    return _clamp_int(raw, 1, 50, 9)
+
+
+def _clamp_int(raw: str, low: int, high: int, default: int) -> int:
     try:
-        return max(1, min(int(raw), 50))
+        return max(low, min(int(raw), high))
     except ValueError:
-        return 9
+        return default
 
 
 def create_server(

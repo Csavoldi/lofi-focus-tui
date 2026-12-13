@@ -1,11 +1,12 @@
 //! Application state: selection, modals, toasts, key handling, command dispatch.
 
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 
-use crate::api::{OptionItem, OptionsPayload, Record, Status};
+use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, Status};
 use crate::theme::Palette;
 
 pub const EQ_BARS: usize = 96;
@@ -30,6 +31,28 @@ impl VocalMode {
         match self {
             Self::Instrumental => Self::Vocals,
             Self::Vocals => Self::Instrumental,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VizMode {
+    Spectrum,
+    Oscilloscope,
+}
+
+impl VizMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spectrum => "spectrum",
+            Self::Oscilloscope => "scope",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Spectrum => Self::Oscilloscope,
+            Self::Oscilloscope => Self::Spectrum,
         }
     }
 }
@@ -108,6 +131,11 @@ pub struct App {
     pub prompt_draft: String,
     pub cursor: usize,
     pub vocal_mode: VocalMode,
+    pub viz_mode: VizMode,
+    pub meter: AudioMeter,
+    pub meter_at: Option<Instant>,
+    pub smooth_bands: [f64; EQ_BARS],
+    pub smooth_wave: [f64; EQ_BARS],
     pub modal: Modal,
     pub records: Vec<Record>,
     pub export_draft: String,
@@ -145,6 +173,11 @@ impl App {
             prompt_draft: String::new(),
             cursor: 0,
             vocal_mode: VocalMode::Instrumental,
+            viz_mode: VizMode::Spectrum,
+            meter: AudioMeter::default(),
+            meter_at: None,
+            smooth_bands: [0.0; EQ_BARS],
+            smooth_wave: [0.0; EQ_BARS],
             modal: Modal::None,
             records: Vec::new(),
             export_draft: EXPORT_DEFAULT_DIR.to_string(),
@@ -244,14 +277,72 @@ impl App {
                 .any(|record| Some(record.session_id.as_str()) == active && record.favorite)
     }
 
-    /// Live equalizer height for bar `i` (0..=7), driven by layered sines.
+    /// Live equalizer height for bar `i` (0..=7): prefers live playback FFT meter,
+    /// falling back to layered sines only before any meter sample has arrived.
     pub fn eq_live(&self, i: usize) -> u8 {
+        if self.has_live_meter() || self.meter_at.is_some() {
+            let v = self.smooth_bands[i.min(EQ_BARS - 1)] * 7.0;
+            return v.clamp(0.0, 7.0).round() as u8;
+        }
         let t = self.now();
         let x = i as f64;
         let v = 3.5
             + 2.6 * (t * 1.7 + x * 0.55).sin() * (t * 0.9 + x * 0.23).cos()
             + 1.4 * (t * 2.6 + x * 1.13).sin();
         v.clamp(0.0, 7.0).round() as u8
+    }
+
+    pub fn apply_meter(&mut self, meter: AudioMeter) {
+        self.meter = meter;
+        self.meter_at = Some(Instant::now());
+    }
+
+    pub fn has_live_meter(&self) -> bool {
+        self.meter.active
+            && !self.meter.bands.is_empty()
+            && self
+                .meter_at
+                .map(|t| t.elapsed() < Duration::from_millis(800))
+                .unwrap_or(false)
+    }
+
+    fn resample_linear(src: &[f64], dst_len: usize, i: usize) -> f64 {
+        if src.is_empty() {
+            return 0.0;
+        }
+        if src.len() == 1 || dst_len <= 1 {
+            return src[0];
+        }
+        let pos = (i as f64) * ((src.len() - 1) as f64) / ((dst_len - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(src.len() - 1);
+        let frac = pos - (lo as f64);
+        src[lo] * (1.0 - frac) + src[hi] * frac
+    }
+
+    pub fn tick_visualizer(&mut self) {
+        if self.status.state == "playing" && self.has_live_meter() {
+            for i in 0..EQ_BARS {
+                let target_band = Self::resample_linear(&self.meter.bands, EQ_BARS, i).clamp(0.0, 1.0);
+                let prev = self.smooth_bands[i];
+                let alpha = if target_band >= prev { 0.65 } else { 0.22 };
+                self.smooth_bands[i] = prev + (target_band - prev) * alpha;
+
+                if !self.meter.wave.is_empty() {
+                    let target_wave =
+                        Self::resample_linear(&self.meter.wave, EQ_BARS, i).clamp(-1.0, 1.0);
+                    self.smooth_wave[i] += (target_wave - self.smooth_wave[i]) * 0.7;
+                }
+            }
+            return;
+        }
+        if self.status.state == "paused" {
+            return;
+        }
+        for i in 0..EQ_BARS {
+            self.smooth_bands[i] *= 0.78;
+            self.smooth_wave[i] *= 0.75;
+        }
     }
 
     pub fn eq_height(&self, i: usize) -> u8 {
@@ -378,6 +469,10 @@ impl App {
             KeyCode::Char('4') => self.sel.style = Self::cycle_idx(self.options.style.len(), self.sel.style, 1),
             KeyCode::Char('5') => self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, 1),
             KeyCode::Char('t') => self.cycle_theme(),
+            KeyCode::Char('w') => {
+                self.viz_mode = self.viz_mode.toggle();
+                self.toast(format!("visualizer: {}", self.viz_mode.as_str()), ToastKind::Info);
+            }
             KeyCode::Char('[') => self.send(tx, Command::Volume(-0.1)),
             KeyCode::Char(']') => self.send(tx, Command::Volume(0.1)),
             KeyCode::Char(',') => self.send(tx, Command::Seek(-10.0)),
@@ -869,6 +964,47 @@ mod tests {
         assert_eq!(app.options.vibe[app.sel.vibe].value, "midnight_flow");
         app.on_key(key(KeyCode::Char('5')), &tx);
         assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+    }
+
+    #[test]
+    fn key_w_toggles_viz_mode() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert_eq!(app.viz_mode, VizMode::Spectrum);
+        app.on_key(key(KeyCode::Char('w')), &tx);
+        assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+        app.on_key(key(KeyCode::Char('w')), &tx);
+        assert_eq!(app.viz_mode, VizMode::Spectrum);
+    }
+
+    #[test]
+    fn apply_meter_and_tick_visualizer_drive_live_eq_heights() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        let mut bands = vec![0.0; 32];
+        for b in &mut bands[..8] {
+            *b = 1.0;
+        }
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands,
+            wave: vec![0.0, 0.8, -0.8, 0.2],
+            rms: 0.4,
+            peak: 0.8,
+        });
+        for _ in 0..8 {
+            app.tick_visualizer();
+        }
+        assert!(app.eq_height(2) > app.eq_height(EQ_BARS - 4));
+        assert!(app.smooth_wave.iter().any(|w| w.abs() > 0.1));
+
+        app.apply_meter(AudioMeter {
+            active: false,
+            ..Default::default()
+        });
+        let before = app.smooth_bands[2];
+        app.tick_visualizer();
+        assert!(app.smooth_bands[2] < before);
     }
 
     fn key(code: KeyCode) -> KeyEvent {

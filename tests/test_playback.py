@@ -3,7 +3,12 @@ import sys
 import numpy as np
 
 from lofi_focus_tui.audio.playback import PlaybackManager
-from lofi_focus_tui.audio.player import NullPlayer, SoundDevicePlayer
+from lofi_focus_tui.audio.player import (
+    NullPlayer,
+    SoundDevicePlayer,
+    compute_audio_meter,
+    inactive_meter,
+)
 from lofi_focus_tui.generation.base import GenerationResult
 
 
@@ -462,3 +467,60 @@ def test_sounddevice_player_loops_seamlessly_without_stopping(monkeypatch):
         outdata, np.array([[0.1], [0.2], [0.1], [0.2], [0.1]], dtype=np.float32)
     )
     assert player.state == "playing"
+
+
+def test_compute_audio_meter_inactive_on_empty_or_invalid():
+    assert compute_audio_meter(None, 48000, 0) == inactive_meter()
+    assert compute_audio_meter(np.array([], dtype=np.float32), 48000, 0) == inactive_meter()
+    assert compute_audio_meter(np.ones(10, dtype=np.float32), 0, 5) == inactive_meter()
+
+
+def test_compute_audio_meter_separates_frequencies_and_scales_volume():
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float32) / sr
+    low = (0.6 * np.sin(2.0 * np.pi * 110.0 * t)).astype(np.float32)
+    high = (0.6 * np.sin(2.0 * np.pi * 6000.0 * t)).astype(np.float32)
+
+    low_meter = compute_audio_meter(low, sr, 4096, volume=1.0, bands=32, wave_points=64)
+    quiet_meter = compute_audio_meter(low, sr, 4096, volume=0.25, bands=32, wave_points=64)
+    high_meter = compute_audio_meter(high, sr, 4096, volume=1.0, bands=32, wave_points=64)
+
+    assert low_meter["active"] is True
+    assert len(low_meter["bands"]) == 32
+    assert len(low_meter["wave"]) == 64
+    assert all(0.0 <= b <= 1.0 for b in low_meter["bands"])
+    assert all(-1.0 <= w <= 1.0 for w in low_meter["wave"])
+    assert max(low_meter["bands"][:10]) > max(low_meter["bands"][22:])
+    assert max(high_meter["bands"][20:]) > max(high_meter["bands"][:8])
+    assert quiet_meter["rms"] < low_meter["rms"]
+    assert quiet_meter["peak"] < low_meter["peak"]
+
+
+def test_compute_audio_meter_loop_and_playback_manager_state():
+    sr = 48000
+    t = np.arange(300, dtype=np.float32) / sr
+    short_sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    loop_meter = compute_audio_meter(short_sine, sr, 10, loop=True, bands=16, wave_points=32)
+    assert loop_meter["active"] is True
+    assert len(loop_meter["bands"]) == 16
+    assert len(loop_meter["wave"]) == 32
+
+    player = NullPlayer()
+    manager = PlaybackManager(player=player)
+    assert manager.meter()["active"] is False
+
+    manager.load(
+        GenerationResult(
+            audio=np.stack([short_sine, short_sine], axis=1),
+            sample_rate=sr,
+            duration_seconds=1,
+            metadata={},
+        )
+    )
+    playing_meter = manager.meter(bands=16, wave_points=32)
+    assert playing_meter["active"] is True
+    assert len(playing_meter["bands"]) == 16
+
+    manager.pause()
+    assert manager.meter()["active"] is False

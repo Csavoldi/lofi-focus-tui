@@ -1,5 +1,5 @@
 from lofi_focus_tui.audio.normalization import apply_fade
-from lofi_focus_tui.audio.player import NullPlayer, Player
+from lofi_focus_tui.audio.player import NullPlayer, Player, inactive_meter
 from lofi_focus_tui.generation.base import GenerationResult
 
 
@@ -110,3 +110,11 @@ class PlaybackManager:
             return False
         duration = self.duration_seconds
         return duration > 0.0 and self.position_seconds >= duration
+
+    def meter(self, bands: int = 32, wave_points: int = 64) -> dict[str, object]:
+        if self.current is None or self.paused:
+            return inactive_meter()
+        player_meter = getattr(self.player, "meter", None)
+        if not callable(player_meter):
+            return inactive_meter()
+        return player_meter(bands=bands, wave_points=wave_points)
