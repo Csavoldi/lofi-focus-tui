@@ -15,6 +15,9 @@ GET  /status             current ``BackendStatus``
 GET  /options            option catalogs, durations, and themes
 GET  /history?limit=N    recent session records, newest first
 GET  /meter              live playback FFT spectrum & oscilloscope trace
+GET  /skins              available skins and the active skin id
+POST /skins/select       body: ``{"skin_id": str}``
+POST /skins/import       body: ``{"path": str}`` — archive a user-supplied .wsz
 POST /session/start      body: ``SessionRequest`` fields (queues next if playing)
 POST /session/next       promote queued session to immediate playback
 POST /session/pause      pause playback
@@ -63,6 +66,7 @@ from lofi_focus_tui.options import (
     VIBE_OPTIONS,
 )
 from lofi_focus_tui.runtime import build_session_manager
+from lofi_focus_tui.skins.manager import SkinError, SkinManager
 from lofi_focus_tui.tui.themes import DEFAULT_THEME, THEMES
 from lofi_focus_tui.tui.widgets import DURATIONS
 
@@ -134,6 +138,7 @@ class ServeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "lofi-serve/0.1"
     manager: Any = None  # injected by create_server
+    skins: SkinManager | None = None  # injected by create_server
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if os.environ.get("LOFI_SERVE_DEBUG"):
@@ -185,6 +190,8 @@ class ServeHandler(BaseHTTPRequestHandler):
                     else inactive_meter()
                 )
                 self._ok(meter=meter)
+            elif url.path == "/skins":
+                self._skins()
             elif url.path == "/options":
                 self._ok(options=options_payload())
             elif url.path == "/history":
@@ -222,6 +229,8 @@ class ServeHandler(BaseHTTPRequestHandler):
                 "/history/play": self._play_history,
                 "/history/rerun": self._rerun,
                 "/export": self._export,
+                "/skins/select": self._skins_select,
+                "/skins/import": self._skins_import,
                 "/shutdown": self._shutdown,
             }
             route = routes.get(url.path)
@@ -317,6 +326,40 @@ class ServeHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _skins(self) -> None:
+        skins = self._require_skins()
+        self._ok(
+            skins=[entry.to_json() for entry in skins.skins()],
+            active_skin_id=skins.active_skin_id,
+        )
+
+    def _skins_select(self) -> None:
+        skins = self._require_skins()
+        skin_id = str(self._body().get("skin_id", "")).strip()
+        if not skin_id:
+            raise ServeError("skin_id is required")
+        try:
+            entry = skins.select(skin_id)
+        except SkinError as exc:
+            raise ServeError(str(exc))
+        self._send_json({"ok": True, "skin": entry.to_json(), "active_skin_id": skin_id})
+
+    def _skins_import(self) -> None:
+        skins = self._require_skins()
+        path = str(self._body().get("path", "")).strip()
+        if not path:
+            raise ServeError("path is required")
+        try:
+            entry = skins.import_wsz(path)
+        except SkinError as exc:
+            raise ServeError(str(exc))
+        self._send_json({"ok": True, "skin": entry.to_json()})
+
+    def _require_skins(self) -> SkinManager:
+        if self.skins is None:
+            raise ServeError("skins are not available", 503)
+        return self.skins
+
     def _shutdown(self) -> None:
         self._ok()
         threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -334,9 +377,16 @@ def _clamp_int(raw: str, low: int, high: int, default: int) -> int:
 
 
 def create_server(
-    manager: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT
+    manager: Any,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    skins: SkinManager | None = None,
 ) -> ThreadingHTTPServer:
-    handler = type("BoundServeHandler", (ServeHandler,), {"manager": manager})
+    handler = type(
+        "BoundServeHandler",
+        (ServeHandler,),
+        {"manager": manager, "skins": skins},
+    )
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     return server
@@ -362,8 +412,9 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config(args.config)
     manager = build_session_manager(config)
+    skins = SkinManager(theme_name=config.theme)
     try:
-        server = create_server(manager, args.host, args.port)
+        server = create_server(manager, args.host, args.port, skins=skins)
     except OSError as exc:
         print(f"lofi-serve: cannot bind {args.host}:{args.port}: {exc}", flush=True)
         return 1

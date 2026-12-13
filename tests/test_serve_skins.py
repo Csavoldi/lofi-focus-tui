@@ -1,0 +1,224 @@
+"""Integration tests for the skin endpoints on the lofi-serve daemon (Task 4).
+
+The daemon fixture mirrors test_serve.py but injects a SkinManager rooted
+under tmp_path, so no test touches the real config or cache directories.
+Fixtures synthesize .wsz archives in memory — the repo ships no skins.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+
+import pytest
+
+from lofi_focus_tui.audio.output import OutputManager
+from lofi_focus_tui.audio.playback import PlaybackManager
+from lofi_focus_tui.audio.player import NullPlayer
+from lofi_focus_tui.backend.session_manager import SessionManager
+from lofi_focus_tui.generation.mock import MockModelAdapter
+from lofi_focus_tui.history import HistoryStore
+from lofi_focus_tui.serve import create_server
+from lofi_focus_tui.skins.manager import SkinManager
+from lofi_focus_tui.tui.themes import THEMES
+from lofi_focus_tui.ui_state import UiStateStore
+
+FULL_VISCOLOR = "\n".join(f"{i},{i + 1},{i + 2}" for i in range(24))
+FULL_PLEDIT = "[Text]\nNormal=FFFFFF\nCurrent=#00FF00\nNormalBG=000000\n"
+
+
+def make_wsz(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def md5_of(blob: bytes) -> str:
+    digest = hashlib.md5(usedforsecurity=False)
+    digest.update(blob)
+    return digest.hexdigest()
+
+
+def skin_blob() -> bytes:
+    return make_wsz(
+        {
+            "VisColor.txt": FULL_VISCOLOR.encode(),
+            "Pledit.TXT": FULL_PLEDIT.encode(),
+        }
+    )
+
+
+@pytest.fixture()
+def skins_daemon(tmp_path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    skins = SkinManager(
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        state_store=UiStateStore(tmp_path / "state.json"),
+    )
+    server = create_server(manager, port=0, skins=skins)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    yield f"http://{host}:{port}", skins
+    server.shutdown()
+    thread.join(timeout=5)
+    server.server_close()
+    manager.shutdown()
+
+
+def get(base: str, path: str) -> dict:
+    with urllib.request.urlopen(base + path, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def post(base: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body or {}).encode()
+    request = urllib.request.Request(
+        base + path, data=data, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def post_error(base: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, path, body)
+    return excinfo.value.code, json.loads(excinfo.value.read())
+
+
+def get_error(base: str, path: str) -> tuple[int, dict]:
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        get(base, path)
+    return excinfo.value.code, json.loads(excinfo.value.read())
+
+
+def test_skins_lists_builtin_themes(skins_daemon):
+    base, _ = skins_daemon
+    payload = get(base, "/skins")
+    assert payload["ok"] is True
+    assert payload["active_skin_id"] == "builtin:city_pop"
+    skins = payload["skins"]
+    assert len(skins) == 10
+    assert all(entry["source"] == "builtin" for entry in skins)
+    assert [entry["id"] for entry in skins] == [
+        f"builtin:{name}" for name in THEMES
+    ]
+    city = next(entry for entry in skins if entry["id"] == "builtin:city_pop")
+    assert city["wsz_path"] is None
+    assert city["palette"]["value"] == "#e8e2d2"
+    assert city["palette"]["accent"] == "#d4a25c"
+    assert city["palette"]["bg"] is None
+    assert len(city["vis"]["spectrum"]) == 16
+    assert len(city["vis"]["scope"]) == 5
+    assert city["vis"]["bg"] == "#121218"
+    assert city["vis"]["peak"] == "#e8e2d2"
+
+
+def test_skins_select_roundtrips_over_http(skins_daemon):
+    base, _ = skins_daemon
+    selected = post(base, "/skins/select", {"skin_id": "builtin:neon_tokyo"})
+    assert selected["ok"] is True
+    assert selected["skin"]["id"] == "builtin:neon_tokyo"
+    assert selected["active_skin_id"] == "builtin:neon_tokyo"
+    assert get(base, "/skins")["active_skin_id"] == "builtin:neon_tokyo"
+
+
+def test_skins_select_unknown_skin_returns_400(skins_daemon):
+    base, _ = skins_daemon
+    status, body = post_error(base, "/skins/select", {"skin_id": "wsz:deadbeef"})
+    assert status == 400
+    assert body["ok"] is False
+    assert "unknown skin" in body["error"]
+
+
+def test_skins_select_missing_skin_id_returns_400(skins_daemon):
+    base, _ = skins_daemon
+    status, body = post_error(base, "/skins/select", {})
+    assert status == 400
+    assert body["ok"] is False
+    assert "skin_id" in body["error"]
+
+
+def test_skins_import_then_select_over_http(skins_daemon, tmp_path):
+    base, skins = skins_daemon
+    blob = skin_blob()
+    source = tmp_path / "downloaded.wsz"
+    source.write_bytes(blob)
+    imported = post(base, "/skins/import", {"path": str(source)})
+    assert imported["ok"] is True
+    skin_id = f"wsz:{md5_of(blob)}"
+    assert imported["skin"]["id"] == skin_id
+    assert imported["skin"]["source"] == "local"
+    assert (skins.cache_skins_dir / f"{md5_of(blob)}.wsz").is_file()
+
+    listed = get(base, "/skins")
+    assert len(listed["skins"]) == 11
+    assert skin_id in {entry["id"] for entry in listed["skins"]}
+
+    selected = post(base, "/skins/select", {"skin_id": skin_id})
+    assert selected["ok"] is True
+    assert get(base, "/skins")["active_skin_id"] == skin_id
+
+
+def test_skins_import_rejects_bad_paths(skins_daemon, tmp_path):
+    base, _ = skins_daemon
+    status, body = post_error(base, "/skins/import", {"path": str(tmp_path / "missing.wsz")})
+    assert status == 400
+    assert body["ok"] is False
+
+    notes = tmp_path / "notes.txt"
+    notes.write_bytes(skin_blob())
+    status, body = post_error(base, "/skins/import", {"path": str(notes)})
+    assert status == 400
+    assert ".wsz" in body["error"]
+
+    corrupt = tmp_path / "corrupt.wsz"
+    corrupt.write_bytes(b"definitely not a zip")
+    status, body = post_error(base, "/skins/import", {"path": str(corrupt)})
+    assert status == 400
+    assert body["ok"] is False
+
+    status, body = post_error(base, "/skins/import", {})
+    assert status == 400
+    assert "path" in body["error"]
+
+
+def test_skins_unavailable_without_injection(tmp_path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    server = create_server(manager, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        status, body = get_error(f"http://{host}:{port}", "/skins")
+        assert status == 503
+        assert body["ok"] is False
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        manager.shutdown()
