@@ -291,6 +291,20 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
                     InMsg::Toast(format!("could not rerun session: {err}"), ToastKind::Err)
                 }
             },
+            Command::Extend(session_id, minutes) => match api.extend(&session_id, minutes) {
+                Ok((status, request)) => {
+                    let _ = tx.send(InMsg::Status(Ok(status)));
+                    let _ = tx.send(InMsg::RerunApplied(request));
+                    let short: String = session_id.chars().take(8).collect();
+                    InMsg::Toast(
+                        format!("extending {short} → {minutes}m (keeping original clip)"),
+                        ToastKind::Info,
+                    )
+                }
+                Err(err) => {
+                    InMsg::Toast(format!("could not extend clip: {err}"), ToastKind::Err)
+                }
+            },
             Command::Export(directory) => match api.export(&directory) {
                 Ok(path) => {
                     let _ = tx.send(InMsg::Records(api.history(9).unwrap_or_default()));

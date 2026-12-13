@@ -6,6 +6,38 @@ from typing import BinaryIO
 import numpy as np
 
 
+def encode_wav16_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+    """Encode float32 mono or stereo audio into an in-memory 16-bit PCM WAV."""
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    samples = np.asarray(audio, dtype=np.float32)
+    channels = samples.shape[1] if samples.ndim == 2 else 1
+    pcm = np.clip(samples, -1.0, 1.0)
+    pcm_i16 = np.round(pcm * 32767.0).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(int(sample_rate))
+        wav.writeframes(pcm_i16.tobytes())
+    return buffer.getvalue()
+
+
+def extract_reference_excerpt_bytes(path: Path, max_seconds: float = 30.0) -> bytes:
+    """Read a WAV file and encode a steady mid-track excerpt as 16-bit WAV bytes."""
+    audio, sample_rate = read_wav_file(path)
+    if sample_rate <= 0 or audio.size == 0:
+        raise ValueError(f"reference audio is empty or invalid: {path}")
+    max_frames = max(1, int(round(max_seconds * sample_rate)))
+    if len(audio) > max_frames:
+        # Pick from the middle-early body to avoid intro/outro fade ramps.
+        start = int((len(audio) - max_frames) * 0.4)
+        excerpt = audio[start : start + max_frames]
+    else:
+        excerpt = audio
+    return encode_wav16_bytes(excerpt, sample_rate)
+
+
 def read_wav_file(path: Path) -> tuple[np.ndarray, int]:
     try:
         with path.open("rb") as wav_file:

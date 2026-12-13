@@ -2145,3 +2145,157 @@ def test_background_generation_error_does_not_interrupt_playback():
         assert manager.playback.current is first_audio
     finally:
         manager.shutdown()
+
+
+def test_extend_session_keeps_original_prefix_and_queues_continuation(tmp_path):
+    from lofi_focus_tui.audio.playback import PlaybackManager
+    from lofi_focus_tui.audio.player import NullPlayer
+    from lofi_focus_tui.audio.wav import read_wav_file
+
+    sample_rate = 22050
+    recorded_calls: list[tuple[object, int, object]] = []
+
+    class SpyExtendModel:
+        name = "spy-extend"
+
+        def generate(self, blueprint, duration_seconds, settings=None):
+            recorded_calls.append((blueprint, duration_seconds, settings))
+            frames = duration_seconds * sample_rate
+            if blueprint.reference_audio_path is None:
+                # Marker ramp in [-0.2, 0.2] on initial 4s clip to verify no double mastering.
+                mono = np.linspace(-0.2, 0.2, frames, dtype=np.float32)
+                stereo = np.column_stack([mono, -mono]).astype(np.float32)
+            else:
+                t = np.arange(frames, dtype=np.float32) / sample_rate
+                wave_l = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+                stereo = np.column_stack([wave_l, wave_l]).astype(np.float32)
+            return GenerationResult(
+                audio=stereo,
+                sample_rate=sample_rate,
+                duration_seconds=duration_seconds,
+                metadata={
+                    "session_id": blueprint.session_id,
+                    "backend": self.name,
+                    "output_path": f"{blueprint.session_id}.wav",
+                },
+            )
+
+    manager = SessionManager(
+        model=SpyExtendModel(),
+        render_seconds_limit=4,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+        generation_defaults=GenerationSettings(seed=4242),
+    )
+    try:
+        req = make_request(generation=GenerationSettings(seed=4242)).model_copy(
+            update={"seed": 4242}
+        )
+        manager.start_session(req)
+        first = manager.wait_for_active_task(timeout=5.0)
+        assert first.state == BackendState.PLAYING
+        first_id = first.active_session_id
+        assert first_id is not None
+        original_record = manager.history_store.find(first_id)
+        assert original_record is not None
+        original_wav, orig_sr = read_wav_file(Path(original_record.audio_path))
+        assert orig_sr == sample_rate
+
+        # Expanding render limit to simulate extending 4s clip to 12s (and >1 chunk if large,
+        # tested cleanly here for prefix preservation, lock fields, and queue behavior).
+        manager.render_seconds_limit = 12
+        status_before, echoed = manager.extend_session(first_id, 10)
+        assert echoed.duration_minutes == 10
+        assert status_before.active_session_id == first_id
+        assert status_before.state == BackendState.PLAYING
+
+        after = manager.wait_for_active_task(timeout=5.0)
+        assert after.state == BackendState.PLAYING
+        assert after.active_session_id == first_id
+        assert after.queued_session_id is not None
+        assert after.queued_session_id != first_id
+
+        extended_record = manager.history_store.find(after.queued_session_id)
+        assert extended_record is not None
+        meta = json.loads(Path(extended_record.metadata_path).read_text(encoding="utf-8"))
+        gen_meta = meta.get("generation", {})
+        assert gen_meta.get("extended_from") == first_id
+        assert gen_meta.get("original_duration_seconds") == pytest.approx(
+            original_wav.shape[0] / orig_sr, abs=0.01
+        )
+        extended_wav, ext_sr = read_wav_file(Path(extended_record.audio_path))
+        assert ext_sr == sample_rate
+        assert extended_wav.shape[0] > original_wav.shape[0]
+
+        # Opening 1.0s of the original WAV must remain intact (not double-mastered),
+        # well before the 2.0s crossfade tail.
+        check_frames = sample_rate
+        assert np.max(np.abs(extended_wav[:check_frames] - original_wav[:check_frames])) < 1e-3
+
+        assert len(recorded_calls) >= 2
+        initial_bp, _, _ = recorded_calls[0]
+        ext_bp, ext_secs, ext_settings = recorded_calls[1]
+        assert ext_secs == 8
+        assert ext_bp.reference_audio_path == original_record.audio_path
+        assert ext_bp.tempo_bpm == initial_bp.tempo_bpm
+        assert ext_bp.key_center == initial_bp.key_center
+        assert ext_bp.motif == initial_bp.motif
+        assert ext_bp.section == "steady_work"
+        assert ext_bp.seed != initial_bp.seed
+        assert ext_settings is not None and ext_settings.seed == ext_bp.seed
+
+        manager.render_seconds_limit = 9
+        with pytest.raises(ValueError, match="longer"):
+            manager.extend_session(after.queued_session_id, 5)
+    finally:
+        manager.shutdown()
+
+
+def test_extend_session_assigns_distinct_seeds_across_multiple_chunks(tmp_path):
+    from lofi_focus_tui.audio.playback import PlaybackManager
+    from lofi_focus_tui.audio.player import NullPlayer
+
+    sample_rate = 8000
+    seen_blueprints = []
+
+    class MultiChunkSpyModel:
+        name = "multi-chunk-spy"
+
+        def generate(self, blueprint, duration_seconds, settings=None):
+            seen_blueprints.append((blueprint, duration_seconds, settings))
+            t = np.arange(duration_seconds * sample_rate, dtype=np.float32) / sample_rate
+            tone = 0.15 * np.sin(2.0 * np.pi * 220.0 * t)
+            audio = np.column_stack([tone, tone]).astype(np.float32)
+            return GenerationResult(
+                audio=audio,
+                sample_rate=sample_rate,
+                duration_seconds=duration_seconds,
+                metadata={"session_id": blueprint.session_id, "backend": self.name},
+            )
+
+    manager = SessionManager(
+        model=MultiChunkSpyModel(),
+        render_seconds_limit=4,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    try:
+        manager.start_session(make_request().model_copy(update={"seed": 100}))
+        first = manager.wait_for_active_task(timeout=5.0)
+        assert first.active_session_id is not None
+
+        # 600s requires multiple chunks when render_seconds_limit allows it.
+        manager.render_seconds_limit = 604
+        manager.extend_session(first.active_session_id, 15)
+        after = manager.wait_for_active_task(timeout=10.0)
+        assert after.queued_session_id is not None
+
+        ext_calls = [item for item in seen_blueprints if item[0].reference_audio_path is not None]
+        assert len(ext_calls) >= 2
+        ext_seeds = [bp.seed for bp, _, _ in ext_calls]
+        assert len(set(ext_seeds)) == len(ext_calls)
+        assert seen_blueprints[0][0].seed not in ext_seeds
+    finally:
+        manager.shutdown()

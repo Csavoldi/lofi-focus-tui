@@ -329,6 +329,61 @@ def test_unknown_paths_return_404(daemon):
 def test_shutdown_endpoint(daemon):
     base, _ = daemon
     assert post(base, "/shutdown") == {"ok": True}
+
+
+def test_extend_endpoint_validates_and_extends_saved_clip(tmp_path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    server = create_server(manager, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    base = f"http://{host}:{port}"
+    try:
+        post(base, "/session/start", start_payload(duration_minutes=5))
+        status = wait_state(base, {"playing"})
+        session_id = status["active_session_id"]
+
+        # Same render_seconds_limit=3 means target is not longer -> 400
+        with pytest.raises(urllib.error.HTTPError) as exc_same:
+            post(base, "/history/extend", {"session_id": session_id, "duration_minutes": 10})
+        assert exc_same.value.code == 400
+
+        with pytest.raises(urllib.error.HTTPError) as exc_bad_mins:
+            post(base, "/history/extend", {"session_id": session_id, "duration_minutes": 2})
+        assert exc_bad_mins.value.code == 400
+
+        with pytest.raises(urllib.error.HTTPError) as exc_missing:
+            post(base, "/history/extend", {"session_id": ""})
+        assert exc_missing.value.code == 400
+
+        manager.render_seconds_limit = 8
+        res = post(base, "/history/extend", {"session_id": session_id, "duration_minutes": 15})
+        assert res["ok"] is True
+        assert res["request"]["duration_minutes"] == 15
+
+        deadline = time.monotonic() + 10.0
+        queued_id = None
+        while time.monotonic() < deadline:
+            cur = get(base, "/status")["status"]
+            if not cur["generating"] and cur["queued_session_id"]:
+                queued_id = cur["queued_session_id"]
+                break
+            time.sleep(0.05)
+        assert queued_id is not None
+        assert queued_id != session_id
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        manager.shutdown()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:

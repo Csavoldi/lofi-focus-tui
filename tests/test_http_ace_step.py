@@ -896,3 +896,75 @@ def test_http_adapter_omits_model_when_empty():
         adapter.close()
 
     assert "model" not in payloads["/release_task"]
+
+
+def test_http_adapter_submits_reference_audio_as_multipart_without_llm_rewrite(tmp_path):
+    ref_path = tmp_path / "source.wav"
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(22050)
+        frames = np.zeros((22050 * 4, 2), dtype=np.int16)
+        frames[:, 0] = 900
+        frames[:, 1] = -900
+        wav.writeframes(frames.tobytes())
+    ref_path.write_bytes(buffer.getvalue())
+
+    seen: dict[str, object] = {"format_called": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/format_input":
+            seen["format_called"] = True
+            return httpx.Response(500)
+        if request.url.path == "/release_task":
+            seen["content_type"] = request.headers.get("content-type", "")
+            seen["body"] = request.read()
+            return httpx.Response(200, json={"data": {"task_id": "task-ref-1"}})
+        if request.url.path == "/query_result":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "task_id": "task-ref-1",
+                            "status": 1,
+                            "result": json.dumps([{"file": "/v1/audio?path=ext.wav"}]),
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio":
+            return httpx.Response(200, content=make_wav_bytes())
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    try:
+        blueprint = make_blueprint().model_copy(update={"reference_audio_path": str(ref_path)})
+        result = adapter.generate(
+            blueprint,
+            duration_seconds=24,
+            settings=GenerationSettings(seed=777, enable_thinking=True),
+        )
+    finally:
+        adapter.close()
+
+    assert seen["format_called"] is False
+    content_type = seen["content_type"]
+    assert isinstance(content_type, str) and "multipart/form-data" in content_type
+    body = seen["body"]
+    assert isinstance(body, bytes)
+    assert b'name="ref_audio"' in body
+    assert b'filename="reference.wav"' in body
+    assert b'name="thinking"\r\n\r\nfalse' in body
+    assert b'name="use_cot_caption"\r\n\r\nfalse' in body
+    assert b'name="use_cot_language"\r\n\r\nfalse' in body
+    assert b'name="use_random_seed"\r\n\r\nfalse' in body
+    assert b'name="seed"\r\n\r\n777' in body
+    assert b'name="audio_duration"\r\n\r\n24' in body
+    assert result.audio.size > 0
+    assert result.metadata["task_id"] == "task-ref-1"
