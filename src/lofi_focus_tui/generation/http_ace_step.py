@@ -1,6 +1,7 @@
 import json
 import time
 import urllib.parse
+from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Callable
 
@@ -8,7 +9,7 @@ import httpx
 import numpy as np
 from pydantic import BaseModel
 
-from lofi_focus_tui.audio.wav import read_wav_bytes
+from lofi_focus_tui.audio.wav import extract_reference_excerpt_bytes, read_wav_bytes
 from lofi_focus_tui.domain import CompositionBlueprint
 from lofi_focus_tui.generation.base import GenerationCancelledError, GenerationResult
 from lofi_focus_tui.generation.prompt_engine import (
@@ -141,6 +142,29 @@ class AceStepHttpAdapter:
                 f"(it may be restarting): {exc}"
             ) from exc
 
+    def _post_multipart(
+        self,
+        path: str,
+        data: dict[str, str],
+        files: dict[str, Any],
+        timeout: httpx.Timeout | None = None,
+    ) -> httpx.Response:
+        try:
+            return self.client.post(
+                path,
+                data=data,
+                files=files,
+                headers=self._headers(),
+                timeout=timeout,
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise RuntimeError(f"cannot reach ACE-Step service at {self.base_url}: {exc}") from exc
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"lost connection to the ACE-Step service at {self.base_url} "
+                f"(it may be restarting): {exc}"
+            ) from exc
+
     def _get(self, path: str, params: dict) -> httpx.Response:
         try:
             return self.client.get(path, params=params, headers=self._headers())
@@ -178,53 +202,54 @@ class AceStepHttpAdapter:
         local_prompt = compose_local_prompt(blueprint)
         lyrics = compose_instrumental_lyrics(blueprint, duration_seconds=int(duration_seconds))
         prompt = local_prompt
-        thinking = settings.enable_thinking
+        thinking = False if blueprint.reference_audio_path else settings.enable_thinking
         key_scale = key_scale_for_metadata(blueprint.key_center)
-        try:
-            response = self.client.post(
-                "/format_input",
-                json={
-                    "prompt": local_prompt,
-                    "lyrics": lyrics,
-                    "temperature": 0.85,
-                    "param_obj": json.dumps(
-                        {
-                            "duration": int(duration_seconds),
-                            "bpm": int(blueprint.tempo_bpm),
-                            "key": key_scale,
-                            "time_signature": blueprint.meter.split("/", 1)[0],
-                            "language": "unknown",
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                },
-                headers=self._headers(),
-                timeout=self._request_timeout(30.0),
-            )
-            response.raise_for_status()
-            formatted = response.json()
-            if not isinstance(formatted, dict) or not isinstance(formatted.get("data"), dict):
-                raise ValueError("ACE-Step HTTP format response data must be an object")
-            data = formatted["data"]
-            caption = data.get("caption")
-            if (
-                not isinstance(caption, str)
-                or not (caption := caption.strip())
-                or len(caption) > MAX_PROMPT_LENGTH
-            ):
-                raise ValueError("ACE-Step HTTP format response caption is invalid")
-            prompt = compose_enriched_prompt(blueprint, caption)
-            if blueprint.vocal_mode == "vocals":
-                lyrics = data.get("lyrics", "")
+        if not blueprint.reference_audio_path:
+            try:
+                response = self.client.post(
+                    "/format_input",
+                    json={
+                        "prompt": local_prompt,
+                        "lyrics": lyrics,
+                        "temperature": 0.85,
+                        "param_obj": json.dumps(
+                            {
+                                "duration": int(duration_seconds),
+                                "bpm": int(blueprint.tempo_bpm),
+                                "key": key_scale,
+                                "time_signature": blueprint.meter.split("/", 1)[0],
+                                "language": "unknown",
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    },
+                    headers=self._headers(),
+                    timeout=self._request_timeout(30.0),
+                )
+                response.raise_for_status()
+                formatted = response.json()
+                if not isinstance(formatted, dict) or not isinstance(formatted.get("data"), dict):
+                    raise ValueError("ACE-Step HTTP format response data must be an object")
+                data = formatted["data"]
+                caption = data.get("caption")
                 if (
-                    not isinstance(lyrics, str)
-                    or not (lyrics := lyrics.strip())
-                    or len(lyrics) > 4096
+                    not isinstance(caption, str)
+                    or not (caption := caption.strip())
+                    or len(caption) > MAX_PROMPT_LENGTH
                 ):
-                    lyrics = ""
-        except (httpx.HTTPError, TypeError, ValueError):
-            pass
+                    raise ValueError("ACE-Step HTTP format response caption is invalid")
+                prompt = compose_enriched_prompt(blueprint, caption)
+                if blueprint.vocal_mode == "vocals":
+                    lyrics = data.get("lyrics", "")
+                    if (
+                        not isinstance(lyrics, str)
+                        or not (lyrics := lyrics.strip())
+                        or len(lyrics) > 4096
+                    ):
+                        lyrics = ""
+            except (httpx.HTTPError, TypeError, ValueError):
+                pass
         payload = {
             "audio_duration": duration_seconds,
             "prompt": prompt,
@@ -243,7 +268,23 @@ class AceStepHttpAdapter:
             payload["model"] = settings.model
         if seed >= 0:
             payload["seed"] = seed
-        response = self._post("/release_task", json=payload)
+        if blueprint.reference_audio_path:
+            payload["use_cot_caption"] = False
+            payload["use_cot_language"] = False
+            excerpt_bytes = extract_reference_excerpt_bytes(
+                Path(blueprint.reference_audio_path), max_seconds=30.0
+            )
+            form_data = {
+                key: (str(value).lower() if isinstance(value, bool) else str(value))
+                for key, value in payload.items()
+            }
+            response = self._post_multipart(
+                "/release_task",
+                data=form_data,
+                files={"ref_audio": ("reference.wav", excerpt_bytes, "audio/wav")},
+            )
+        else:
+            response = self._post("/release_task", json=payload)
         response.raise_for_status()
         return TaskSubmission.from_payload(response.json())
 

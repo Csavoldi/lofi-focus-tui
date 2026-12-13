@@ -10,6 +10,8 @@ from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
+import numpy as np
+
 from lofi_focus_tui.audio.continuity import (
     analyze_boundary,
     analyze_chunk,
@@ -20,7 +22,12 @@ from lofi_focus_tui.audio.mastering import (
     master_session_audio,
     resolve_mastering_profile,
 )
-from lofi_focus_tui.audio.normalization import crossfade, ensure_stereo, trim_edge_silence
+from lofi_focus_tui.audio.normalization import (
+    apply_true_peak_limiter,
+    crossfade,
+    ensure_stereo,
+    trim_edge_silence,
+)
 from lofi_focus_tui.audio.output import OutputManager
 from lofi_focus_tui.audio.playback import PlaybackManager
 from lofi_focus_tui.audio.player import inactive_meter
@@ -226,8 +233,99 @@ class SessionManager:
         blueprint = self._apply_refinement_adjustments(blueprint)
         duration_seconds, chunk_durations = self._resolve_timing(request, device)
         settings = request.generation or self.generation_defaults
+        return self._submit_session_task(
+            safe_request=safe_request,
+            plan=plan,
+            blueprint=blueprint,
+            duration_seconds=duration_seconds,
+            chunk_durations=chunk_durations,
+            settings=settings,
+            device_backend=device.backend,
+            keep_playing=keep_playing,
+            source_audio=None,
+            source_sample_rate=0,
+            extended_from=None,
+        )
+
+    def extend_session(
+        self,
+        session_id: str,
+        duration_minutes: int,
+        *,
+        keep_playing: bool = True,
+    ) -> tuple[BackendStatus, SessionRequest]:
+        """Keep an existing clip intact and generate an audio-conditioned continuation."""
+        self._ensure_open()
+        record, saved_meta = self._load_saved_session_context(session_id)
+        source_path = Path(record.audio_path).expanduser()
+        if not source_path.is_file():
+            raise FileNotFoundError(f"saved audio not found: {source_path}")
+
+        orig_audio, orig_sr = read_wav_file(source_path)
+        orig_stereo = ensure_stereo(orig_audio)
+        existing_seconds = (
+            len(orig_stereo) / float(orig_sr)
+            if orig_sr > 0
+            else float(record.duration_seconds)
+        )
+
+        request = self.build_rerun_request(session_id, duration_minutes)
+        device = choose_device(request.device_preference)
+        safe_request = request.model_copy(
+            update={
+                "seed": record.seed,
+                "style_tags": map_style_tags(request.style_tags),
+            }
+        )
+        plan = expand_preset(safe_request)
+        blueprint = create_blueprint(plan)
+        blueprint = _lock_blueprint_to_saved(blueprint, saved_meta, str(source_path))
+
+        target_seconds = duration_minutes * 60
+        if self.render_seconds_limit is not None:
+            target_seconds = min(target_seconds, self.render_seconds_limit)
+        remaining_seconds = int(round(target_seconds - existing_seconds))
+        if remaining_seconds <= 1:
+            existing_mins = max(1, int(round(existing_seconds / 60.0)))
+            raise ValueError(
+                f"target duration must be longer than the existing {existing_mins}m clip"
+            )
+
+        chunk_durations = self._chunk_durations_for_seconds(remaining_seconds, device)
+        settings = request.generation or self.generation_defaults
+        status = self._submit_session_task(
+            safe_request=safe_request,
+            plan=plan,
+            blueprint=blueprint,
+            duration_seconds=int(round(existing_seconds + sum(chunk_durations))),
+            chunk_durations=chunk_durations,
+            settings=settings,
+            device_backend=device.backend,
+            keep_playing=keep_playing,
+            source_audio=orig_stereo,
+            source_sample_rate=orig_sr,
+            extended_from=session_id,
+        )
+        return status, request
+
+    def _submit_session_task(
+        self,
+        *,
+        safe_request: SessionRequest,
+        plan,
+        blueprint,
+        duration_seconds: int,
+        chunk_durations: list[int],
+        settings: GenerationSettings | None,
+        device_backend: str,
+        keep_playing: bool,
+        source_audio: np.ndarray | None,
+        source_sample_rate: int,
+        extended_from: str | None,
+    ) -> BackendStatus:
         task = GenerationTask(task_id=str(uuid4()), session_id=plan.session_id)
         recent_sessions = self._recent_session_labels()
+        initial_msg = "extending clip" if extended_from else "generating"
         with self._playback_lock:
             with self._lock:
                 self._ensure_open_locked()
@@ -242,7 +340,7 @@ class SessionManager:
                             "active_task_id": task.task_id,
                             "generating": True,
                             "generation_progress": 0.0,
-                            "generation_message": "generating",
+                            "generation_message": initial_msg,
                             "generation_chunk_index": 0,
                             "generation_chunk_count": len(chunk_durations),
                             "generation_error": None,
@@ -254,19 +352,19 @@ class SessionManager:
                     self.playback.stop()
                     status = BackendStatus(
                         state=BackendState.GENERATING,
-                        message="generating",
+                        message=initial_msg,
                         active_session_id=plan.session_id,
                         progress=0.0,
                         active_task_id=task.task_id,
                         backend=self.model.name,
-                        device=device.backend,
+                        device=device_backend,
                         playback=self._playback_mode(),
                         recent_sessions=recent_sessions,
                         chunk_index=0,
                         chunk_count=len(chunk_durations),
                         generating=True,
                         generation_progress=0.0,
-                        generation_message="generating",
+                        generation_message=initial_msg,
                         generation_chunk_index=0,
                         generation_chunk_count=len(chunk_durations),
                     )
@@ -280,7 +378,10 @@ class SessionManager:
                     duration_seconds,
                     chunk_durations,
                     settings,
-                    device.backend,
+                    device_backend,
+                    source_audio,
+                    source_sample_rate,
+                    extended_from,
                 )
                 with self._futures_lock:
                     self._futures.add(future)
@@ -625,6 +726,9 @@ class SessionManager:
         chunk_durations: list[int],
         settings: GenerationSettings | None,
         device_backend: str,
+        source_audio: np.ndarray | None = None,
+        source_sample_rate: int = 0,
+        extended_from: str | None = None,
     ) -> None:
         with self._lock:
             self._running_tasks += 1
@@ -635,7 +739,7 @@ class SessionManager:
                 self._update_task_status(
                     task,
                     state=BackendState.GENERATING,
-                    message="generating",
+                    message="extending clip" if extended_from else "generating",
                     progress=0.5,
                     device_backend=device_backend,
                     chunk_index=0,
@@ -649,24 +753,43 @@ class SessionManager:
                     settings=settings,
                     device_backend=device_backend,
                 )
-                result, final_report, refinement_log = self._refine_until_accepted(
-                    task,
-                    plan,
-                    blueprint,
-                    chunk_durations,
-                    settings,
-                    device_backend,
-                    result,
-                )
-                self._last_refinement_log = refinement_log
-                result = self._master_session_result(
-                    task,
-                    request,
-                    plan,
-                    result,
-                    len(chunk_durations),
-                    device_backend,
-                )
+                if source_audio is not None:
+                    self._last_refinement_log = []
+                    final_report = None
+                    result = self._master_session_result(
+                        task,
+                        request,
+                        plan,
+                        result,
+                        len(chunk_durations),
+                        device_backend,
+                    )
+                    result = self._stitch_extension(
+                        source_audio=source_audio,
+                        source_sample_rate=source_sample_rate,
+                        continuation=result,
+                        session_id=plan.session_id,
+                        extended_from=extended_from,
+                    )
+                else:
+                    result, final_report, refinement_log = self._refine_until_accepted(
+                        task,
+                        plan,
+                        blueprint,
+                        chunk_durations,
+                        settings,
+                        device_backend,
+                        result,
+                    )
+                    self._last_refinement_log = refinement_log
+                    result = self._master_session_result(
+                        task,
+                        request,
+                        plan,
+                        result,
+                        len(chunk_durations),
+                        device_backend,
+                    )
                 self._complete_task_success(
                     task,
                     request,
@@ -707,6 +830,47 @@ class SessionManager:
                 should_finalize = self._closed and self._running_tasks == 0
             if should_finalize:
                 self._finalize_resources()
+
+    def _stitch_extension(
+        self,
+        *,
+        source_audio: np.ndarray,
+        source_sample_rate: int,
+        continuation: GenerationResult,
+        session_id: str,
+        extended_from: str | None,
+    ) -> GenerationResult:
+        """Join the preserved original clip to a newly generated continuation."""
+        sr = continuation.sample_rate
+        orig = source_audio
+        if source_sample_rate > 0 and source_sample_rate != sr:
+            orig = _resample_stereo_linear(orig, source_sample_rate, sr)
+        orig_seconds = len(orig) / float(sr) if sr > 0 else 0.0
+        trimmed_orig = trim_edge_silence(orig, sr, edge="end")
+        trimmed_cont = trim_edge_silence(continuation.audio, sr, edge="start")
+        combined = crossfade(trimmed_orig, trimmed_cont, sr, self.crossfade_seconds)
+        ceiling_db = self.mastering_config.true_peak_db
+        if np.max(np.abs(combined)) > 10.0 ** (ceiling_db / 20.0):
+            combined, _ = apply_true_peak_limiter(
+                combined,
+                sample_rate=sr,
+                ceiling_dbtp=ceiling_db,
+            )
+        metadata = dict(continuation.metadata)
+        metadata.update(
+            {
+                "session_id": session_id,
+                "extended_from": extended_from,
+                "original_duration_seconds": round(orig_seconds, 2),
+                "actual_duration_seconds": len(combined) / float(sr),
+            }
+        )
+        return GenerationResult(
+            audio=np.asarray(combined, dtype=np.float32),
+            sample_rate=sr,
+            duration_seconds=len(combined) / float(sr),
+            metadata=metadata,
+        )
 
     def _master_session_result(
         self,
@@ -1050,6 +1214,26 @@ class SessionManager:
                 generation_error=(error if state == BackendState.ERROR else None),
             )
 
+    def _chunk_durations_for_seconds(self, total_seconds: int, device) -> list[int]:
+        if self.chunk_seconds is None:
+            per_chunk = self.render_seconds_limit or device.recommended_render_seconds or 30
+            if device.recommended_render_seconds:
+                per_chunk = min(per_chunk, device.recommended_render_seconds)
+            per_chunk = max(1, per_chunk)
+            if total_seconds <= per_chunk:
+                return [total_seconds]
+            count = max(1, ceil(total_seconds / per_chunk))
+            return [
+                min(per_chunk, total_seconds - (idx * per_chunk))
+                for idx in range(count)
+            ]
+        chunk_seconds = max(1, self.chunk_seconds)
+        chunk_count = max(1, ceil(total_seconds / chunk_seconds))
+        return [
+            min(chunk_seconds, total_seconds - (idx * chunk_seconds))
+            for idx in range(chunk_count)
+        ]
+
     def _resolve_timing(self, request: SessionRequest, device) -> tuple[int, list[int]]:
         requested_seconds = request.duration_minutes * 60
         if self.chunk_seconds is None:
@@ -1062,14 +1246,7 @@ class SessionManager:
         duration_seconds = requested_seconds
         if self.render_seconds_limit is not None:
             duration_seconds = min(duration_seconds, self.render_seconds_limit)
-        chunk_seconds = self.chunk_seconds
-        chunk_seconds = max(1, chunk_seconds)
-        chunk_count = max(1, ceil(duration_seconds / chunk_seconds))
-        chunk_durations = [
-            min(chunk_seconds, duration_seconds - (chunk_index * chunk_seconds))
-            for chunk_index in range(chunk_count)
-        ]
-        return duration_seconds, chunk_durations
+        return duration_seconds, self._chunk_durations_for_seconds(duration_seconds, device)
 
     def _generate_session_result(
         self,
@@ -1084,6 +1261,7 @@ class SessionManager:
         chunk_metadata = []
         chunk_count = len(chunk_durations)
         handoff: list[str] = []
+        is_extension = bool(blueprint.reference_audio_path)
         for chunk_index, chunk_duration in enumerate(chunk_durations):
             self._raise_if_cancelled(task)
             with self._lock:
@@ -1091,7 +1269,7 @@ class SessionManager:
                 self._chunk_seconds = float(chunk_duration)
             chunk_blueprint = (
                 blueprint
-                if chunk_count == 1
+                if (chunk_count == 1 and not is_extension)
                 else create_chunk_blueprint(
                     plan,
                     chunk_index,
@@ -1100,11 +1278,33 @@ class SessionManager:
                     base_blueprint=blueprint,
                 )
             )
+            chunk_settings = settings
+            if is_extension:
+                chunk_seed = blueprint.seed + (chunk_index + 1) * 1013
+                chunk_notes = list(chunk_blueprint.continuation_constraints)
+                mid_groove_note = (
+                    "begins mid-groove at full energy, continuing the established texture"
+                )
+                if mid_groove_note not in chunk_notes:
+                    chunk_notes.append(mid_groove_note)
+                chunk_blueprint = chunk_blueprint.model_copy(
+                    update={
+                        "seed": chunk_seed,
+                        "section": (
+                            "steady_work"
+                            if chunk_blueprint.section in ("", "warmup", "settle")
+                            else chunk_blueprint.section
+                        ),
+                        "continuation_constraints": chunk_notes,
+                    }
+                )
+                if settings is not None and settings.seed >= 0:
+                    chunk_settings = settings.model_copy(update={"seed": chunk_seed})
             result = self._generate_chunk_with_retries(
                 task,
                 chunk_blueprint,
                 duration_seconds=chunk_duration,
-                settings=settings,
+                settings=chunk_settings,
                 chunk_index=chunk_index,
                 chunk_count=chunk_count,
                 device_backend=device_backend,
@@ -1677,6 +1877,22 @@ class SessionManager:
         with self._history_lock:
             return self.history_store.list(limit=limit)
 
+    def _load_saved_session_context(self, session_id: str) -> tuple[SessionRecord, dict]:
+        record = None
+        if self.history_store is not None:
+            with self._history_lock:
+                record = self.history_store.find(session_id)
+        if record is None:
+            raise ValueError(f"Unknown session: {session_id}")
+        metadata: dict = {}
+        try:
+            parsed = loads(Path(record.metadata_path).read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                metadata = parsed
+        except (OSError, ValueError):
+            metadata = {}
+        return record, metadata
+
     def build_rerun_request(self, session_id: str, duration_minutes: int) -> SessionRequest:
         """Rebuild a rerunnable request from a history record.
 
@@ -1685,20 +1901,10 @@ class SessionManager:
         Only the duration is overridden so the rerun reproduces the original
         musical intent at a different length.
         """
-        record = None
-        if self.history_store is not None:
-            with self._history_lock:
-                record = self.history_store.find(session_id)
-        if record is None:
-            raise ValueError(f"Unknown session: {session_id}")
-
+        record, metadata = self._load_saved_session_context(session_id)
         saved: dict = {}
-        try:
-            metadata = loads(Path(record.metadata_path).read_text(encoding="utf-8"))
-            if isinstance(metadata, dict) and isinstance(metadata.get("request"), dict):
-                saved = metadata["request"]
-        except (OSError, ValueError):
-            saved = {}
+        if isinstance(metadata.get("request"), dict):
+            saved = metadata["request"]
 
         focus = record.focus if record.focus in FOCUS_OPTIONS else "deep_work"
         if isinstance(saved.get("focus"), str) and saved["focus"] in FOCUS_OPTIONS:
@@ -1807,6 +2013,45 @@ class SessionManager:
     @staticmethod
     def _output_path(metadata: dict[str, str]) -> str | None:
         return metadata.get("output_path") or metadata.get("path")
+
+
+def _lock_blueprint_to_saved(blueprint, saved_meta: dict, reference_audio_path: str):
+    """Preserve saved tempo, key, instruments, and reference audio when extending."""
+    saved_bp = saved_meta.get("blueprint") if isinstance(saved_meta, dict) else None
+    updates: dict[str, object] = {"reference_audio_path": reference_audio_path}
+    if isinstance(saved_bp, dict):
+        for field in (
+            "tempo_bpm",
+            "key_center",
+            "meter",
+            "motif",
+            "drum_feel",
+            "bass_behavior",
+            "genre_tags",
+            "style_family",
+            "sound_design_tags",
+        ):
+            val = saved_bp.get(field)
+            if val:
+                updates[field] = val
+    return blueprint.model_copy(update=updates)
+
+
+def _resample_stereo_linear(
+    samples: np.ndarray,
+    src_sr: int,
+    dst_sr: int,
+) -> np.ndarray:
+    """Lightweight linear resampler for mismatched extend sample rates."""
+    if src_sr <= 0 or dst_sr <= 0 or len(samples) == 0 or src_sr == dst_sr:
+        return samples
+    out_frames = max(1, int(round(len(samples) * float(dst_sr) / float(src_sr))))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, out_frames, endpoint=False)
+    out = np.empty((out_frames, samples.shape[1]), dtype=np.float32)
+    for ch in range(samples.shape[1]):
+        out[:, ch] = np.interp(x_new, x_old, samples[:, ch]).astype(np.float32)
+    return out
 
 
 def _saved_choice(value) -> str | None:

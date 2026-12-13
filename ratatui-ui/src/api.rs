@@ -374,8 +374,21 @@ impl Api {
     }
 
     pub fn rerun(&self, session_id: &str, minutes: i32) -> Result<(Status, Value), String> {
+        self.post_session_variant("/history/rerun", session_id, minutes)
+    }
+
+    pub fn extend(&self, session_id: &str, minutes: i32) -> Result<(Status, Value), String> {
+        self.post_session_variant("/history/extend", session_id, minutes)
+    }
+
+    fn post_session_variant(
+        &self,
+        path: &str,
+        session_id: &str,
+        minutes: i32,
+    ) -> Result<(Status, Value), String> {
         let value = self.post_value(
-            "/history/rerun",
+            path,
             &json!({"session_id": session_id, "duration_minutes": minutes}),
         )?;
         Self::check_ok(&value)?;

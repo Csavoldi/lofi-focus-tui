@@ -59,11 +59,18 @@ impl VizMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    Play,
+    Rerun,
+    Extend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
     None,
     Guide { scroll: usize },
-    History { rerun: bool },
-    RerunDuration { record: usize },
+    History { action: HistoryAction },
+    DurationPicker { record: usize, extend: bool },
     Export,
 }
 
@@ -96,6 +103,7 @@ pub enum Command {
     ToggleFavorite,
     PlayHistory(String),
     Rerun(String, i32),
+    Extend(String, i32),
     Export(String),
     RefreshHistory,
     Ping,
@@ -556,8 +564,10 @@ impl App {
         }
         match self.modal {
             Modal::Guide { scroll } => return self.on_guide_key(key, scroll),
-            Modal::History { rerun } => return self.on_history_key(key, rerun, tx),
-            Modal::RerunDuration { record } => return self.on_rerun_key(key, record, tx),
+            Modal::History { action } => return self.on_history_key(key, action, tx),
+            Modal::DurationPicker { record, extend } => {
+                return self.on_duration_key(key, record, extend, tx)
+            }
             Modal::Export => return self.on_export_key(key, tx),
             Modal::None => {}
         }
@@ -613,6 +623,7 @@ impl App {
             }
             KeyCode::Char('o') => self.open_history(tx),
             KeyCode::Char('y') => self.open_rerun(tx),
+            KeyCode::Char('g') => self.open_extend(tx),
             KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
             _ => {}
         }
@@ -641,23 +652,32 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) => match hit.map(|h| h.target) {
                     Some(ClickTarget::ModalHistoryRow(idx)) => {
-                        if let Modal::History { rerun } = self.modal {
+                        if let Modal::History { action } = self.modal {
                             if let Some(record) = self.records.get(idx).cloned() {
-                                if rerun {
-                                    self.modal = Modal::RerunDuration { record: idx };
-                                } else {
-                                    self.modal = Modal::None;
-                                    self.send(tx, Command::PlayHistory(record.session_id));
+                                match action {
+                                    HistoryAction::Play => {
+                                        self.modal = Modal::None;
+                                        self.send(tx, Command::PlayHistory(record.session_id));
+                                    }
+                                    HistoryAction::Rerun => {
+                                        self.modal = Modal::DurationPicker {
+                                            record: idx,
+                                            extend: false,
+                                        };
+                                    }
+                                    HistoryAction::Extend => {
+                                        self.modal = Modal::DurationPicker {
+                                            record: idx,
+                                            extend: true,
+                                        };
+                                    }
                                 }
                             }
                         }
                     }
                     Some(ClickTarget::ModalRerunDuration(minutes)) => {
-                        if let Modal::RerunDuration { record } = self.modal {
-                            if let Some(record_item) = self.records.get(record).cloned() {
-                                self.modal = Modal::None;
-                                self.send(tx, Command::Rerun(record_item.session_id, minutes));
-                            }
+                        if let Modal::DurationPicker { record, extend } = self.modal {
+                            self.dispatch_duration_pick(record, minutes, extend, tx);
                         }
                     }
                     Some(ClickTarget::ModalBody) => {}
@@ -806,7 +826,9 @@ impl App {
             self.toast("no previous sessions in history yet", ToastKind::Info);
             return;
         }
-        self.modal = Modal::History { rerun: false };
+        self.modal = Modal::History {
+            action: HistoryAction::Play,
+        };
     }
 
     fn open_rerun(&mut self, tx: &Sender<Command>) {
@@ -815,7 +837,63 @@ impl App {
             self.toast("no previous sessions in history yet", ToastKind::Info);
             return;
         }
-        self.modal = Modal::History { rerun: true };
+        self.modal = Modal::History {
+            action: HistoryAction::Rerun,
+        };
+    }
+
+    fn open_extend(&mut self, tx: &Sender<Command>) {
+        if let Some(active_id) = self.status.active_session_id.as_deref() {
+            if let Some(idx) = self
+                .records
+                .iter()
+                .position(|record| record.session_id == active_id)
+            {
+                self.modal = Modal::DurationPicker {
+                    record: idx,
+                    extend: true,
+                };
+                return;
+            }
+        }
+        if self.records.is_empty() {
+            self.send(tx, Command::RefreshHistory);
+            self.toast("no saved sessions to extend yet", ToastKind::Info);
+            return;
+        }
+        self.modal = Modal::History {
+            action: HistoryAction::Extend,
+        };
+    }
+
+    fn dispatch_duration_pick(
+        &mut self,
+        record: usize,
+        minutes: i32,
+        extend: bool,
+        tx: &Sender<Command>,
+    ) {
+        let Some(record_item) = self.records.get(record).cloned() else {
+            self.modal = Modal::None;
+            return;
+        };
+        if extend && (minutes as i64) <= record_item.minutes() {
+            self.toast(
+                format!(
+                    "pick a duration longer than {}m to extend",
+                    record_item.minutes()
+                ),
+                ToastKind::Info,
+            );
+            return;
+        }
+        self.modal = Modal::None;
+        let cmd = if extend {
+            Command::Extend(record_item.session_id, minutes)
+        } else {
+            Command::Rerun(record_item.session_id, minutes)
+        };
+        self.send(tx, cmd);
     }
 
     fn begin_edit(&mut self) {
@@ -885,20 +963,28 @@ impl App {
         }
     }
 
-    fn on_history_key(&mut self, key: KeyEvent, rerun: bool, tx: &Sender<Command>) {
+    fn on_history_key(&mut self, key: KeyEvent, action: HistoryAction, tx: &Sender<Command>) {
         match key.code {
             KeyCode::Esc => self.modal = Modal::None,
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = c as usize - '1' as usize;
-                if self.records.get(idx).is_some() {
-                    self.modal = if rerun {
-                        Modal::RerunDuration { record: idx }
-                    } else {
-                        Modal::None
-                    };
-                    if !rerun {
-                        if let Some(record) = self.records.get(idx).cloned() {
+                if let Some(record) = self.records.get(idx).cloned() {
+                    match action {
+                        HistoryAction::Play => {
+                            self.modal = Modal::None;
                             self.send(tx, Command::PlayHistory(record.session_id));
+                        }
+                        HistoryAction::Rerun => {
+                            self.modal = Modal::DurationPicker {
+                                record: idx,
+                                extend: false,
+                            };
+                        }
+                        HistoryAction::Extend => {
+                            self.modal = Modal::DurationPicker {
+                                record: idx,
+                                extend: true,
+                            };
                         }
                     }
                 }
@@ -907,26 +993,26 @@ impl App {
         }
     }
 
-    fn on_rerun_key(&mut self, key: KeyEvent, record: usize, tx: &Sender<Command>) {
+    fn on_duration_key(
+        &mut self,
+        key: KeyEvent,
+        record: usize,
+        extend: bool,
+        tx: &Sender<Command>,
+    ) {
         match key.code {
             KeyCode::Esc => self.modal = Modal::None,
             KeyCode::Enter => {
                 if let Some(record_item) = self.records.get(record) {
                     let minutes = record_item.minutes();
-                    let session_id = record_item.session_id.clone();
                     let longer = self.next_longer_duration(minutes);
-                    self.modal = Modal::None;
-                    self.send(tx, Command::Rerun(session_id, longer));
+                    self.dispatch_duration_pick(record, longer, extend, tx);
                 }
             }
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = c as usize - '1' as usize;
-                if let (Some(record_item), Some(&minutes)) =
-                    (self.records.get(record), self.options.durations.get(idx))
-                {
-                    let session_id = record_item.session_id.clone();
-                    self.modal = Modal::None;
-                    self.send(tx, Command::Rerun(session_id, minutes));
+                if let Some(&minutes) = self.options.durations.get(idx) {
+                    self.dispatch_duration_pick(record, minutes, extend, tx);
                 }
             }
             _ => {}
@@ -1506,5 +1592,79 @@ mod tests {
 
         app.on_key(key(KeyCode::Char('n')), &tx);
         assert!(matches!(rx.try_recv().unwrap(), Command::PlayNext));
+    }
+
+    #[test]
+    fn extend_key_picks_active_record_or_history_and_dispatches_longer_duration() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+
+        // No active session -> g opens history selector in Extend mode.
+        app.records.push(Record {
+            session_id: "clip-5m-1111".to_string(),
+            preset: "classic_lofi".to_string(),
+            focus: "deep_work".to_string(),
+            created_at: "2026-12-12T20:00".to_string(),
+            duration_seconds: 300,
+            ..Default::default()
+        });
+        app.on_key(key(KeyCode::Char('g')), &tx);
+        assert_eq!(
+            app.modal,
+            Modal::History {
+                action: HistoryAction::Extend
+            }
+        );
+
+        // Selecting record 1 opens DurationPicker in extend mode.
+        app.on_key(key(KeyCode::Char('1')), &tx);
+        assert_eq!(
+            app.modal,
+            Modal::DurationPicker {
+                record: 0,
+                extend: true
+            }
+        );
+
+        // Picking 5m (index 0) is rejected because 5m <= 5m clip.
+        app.on_key(key(KeyCode::Char('1')), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            app.modal,
+            Modal::DurationPicker {
+                record: 0,
+                extend: true
+            }
+        );
+
+        // Active session in records -> g jumps directly to DurationPicker in extend mode.
+        app.modal = Modal::None;
+        app.status.active_session_id = Some("clip-5m-1111".to_string());
+        app.on_key(key(KeyCode::Char('g')), &tx);
+        assert_eq!(
+            app.modal,
+            Modal::DurationPicker {
+                record: 0,
+                extend: true
+            }
+        );
+
+        // Index 6 in durations is 90m -> emits Command::Extend("clip-5m-1111", 90).
+        let idx_90 = app
+            .options
+            .durations
+            .iter()
+            .position(|&m| m == 90)
+            .expect("90m preset duration");
+        let digit = char::from_digit((idx_90 + 1) as u32, 10).unwrap();
+        app.on_key(key(KeyCode::Char(digit)), &tx);
+        assert_eq!(app.modal, Modal::None);
+        match rx.try_recv().unwrap() {
+            Command::Extend(id, mins) => {
+                assert_eq!(id, "clip-5m-1111");
+                assert_eq!(mins, 90);
+            }
+            other => panic!("expected Extend, got {other:?}"),
+        }
     }
 }

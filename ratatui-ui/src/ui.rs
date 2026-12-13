@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, ClickTarget, HitRegion, Modal, SettingField, ToastKind, VizMode, EQ_BARS,
+    App, ClickTarget, HistoryAction, HitRegion, Modal, SettingField, ToastKind, VizMode, EQ_BARS,
     EXPORT_DEFAULT_DIR,
 };
 use crate::theme::Palette;
@@ -32,7 +32,7 @@ const KEYBAR_SETUP: [(&str, &str); 12] = [
     ("6", "master"),
 ];
 
-const KEYBAR_PLAYBACK: [(&str, &str); 14] = [
+const KEYBAR_PLAYBACK: [(&str, &str); 15] = [
     ("w", "viz"),
     ("t", "theme"),
     ("[ ]", "volume"),
@@ -44,6 +44,7 @@ const KEYBAR_PLAYBACK: [(&str, &str); 14] = [
     ("e", "export"),
     ("o", "history"),
     ("y", "rerun"),
+    ("g", "extend"),
     ("h", "guide"),
     ("q", "quit"),
     ("esc", "close"),
@@ -979,14 +980,24 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 "↑/↓ scroll · click outside close".to_string(),
             )
         }
-        Modal::History { rerun } => (
-            if rerun { "rerun a saved session" } else { "play a saved session" }.to_string(),
-            history_lines(app, rerun),
+        Modal::History { action } => (
+            match action {
+                HistoryAction::Play => "play a saved session",
+                HistoryAction::Rerun => "rerun a saved session",
+                HistoryAction::Extend => "extend a saved clip",
+            }
+            .to_string(),
+            history_lines(app, action),
             "click or number picks · esc cancels".to_string(),
         ),
-        Modal::RerunDuration { record } => (
-            "rerun duration".to_string(),
-            rerun_duration_lines(app, record),
+        Modal::DurationPicker { record, extend } => (
+            if extend {
+                "extend clip duration"
+            } else {
+                "rerun duration"
+            }
+            .to_string(),
+            duration_picker_lines(app, record, extend),
             "click or number chooses · enter = longer · esc cancels".to_string(),
         ),
         Modal::Export => (
@@ -1041,7 +1052,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 );
             }
         }
-        Modal::RerunDuration { .. } => {
+        Modal::DurationPicker { .. } => {
             for (idx, &minutes) in app.options.durations.iter().enumerate() {
                 let row = idx + 2;
                 if row < body_height {
@@ -1142,9 +1153,13 @@ fn guide_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn history_lines(app: &App, rerun: bool) -> Vec<Line<'static>> {
+fn history_lines(app: &App, action: HistoryAction) -> Vec<Line<'static>> {
     let palette = app.palette;
-    let verb = if rerun { "rerun" } else { "play" };
+    let verb = match action {
+        HistoryAction::Play => "play",
+        HistoryAction::Rerun => "rerun",
+        HistoryAction::Extend => "extend",
+    };
     let mut lines: Vec<Line<'static>> = Vec::new();
     if app.records.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1183,7 +1198,7 @@ fn history_lines(app: &App, rerun: bool) -> Vec<Line<'static>> {
     lines
 }
 
-fn rerun_duration_lines(app: &App, record: usize) -> Vec<Line<'static>> {
+fn duration_picker_lines(app: &App, record: usize, extend: bool) -> Vec<Line<'static>> {
     let palette = app.palette;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let Some(record_item) = app.records.get(record) else {
@@ -1200,12 +1215,25 @@ fn rerun_duration_lines(app: &App, record: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     for (idx, duration) in app.options.durations.iter().enumerate() {
         let minutes = *duration as i64;
-        let marker = if minutes == original {
+        let marker = if extend {
+            if minutes > original {
+                "  ← extend to this length"
+            } else if minutes == original {
+                "  (current length)"
+            } else {
+                "  (shorter)"
+            }
+        } else if minutes == original {
             "  ← original"
         } else if minutes > original {
             "  ← longer rerun"
         } else {
             ""
+        };
+        let value_color = if extend && minutes <= original {
+            palette.desc
+        } else {
+            palette.value
         };
         lines.push(Line::from(vec![
             Span::styled(
@@ -1216,7 +1244,7 @@ fn rerun_duration_lines(app: &App, record: usize) -> Vec<Line<'static>> {
             ),
             Span::styled(
                 format!("{minutes:>3} min{marker}"),
-                Style::new().fg(palette.value),
+                Style::new().fg(value_color),
             ),
         ]));
     }

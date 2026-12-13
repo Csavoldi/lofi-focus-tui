@@ -235,6 +235,8 @@ class CompositionBlueprint(BaseModel):
     # Club/electronic sound-design metadata derived from preset/vibe/slang.
     style_family: Literal["focus", "club"] = "focus"
     sound_design_tags: list[str] = Field(default_factory=list)
+    # Optional saved WAV path passed as reference_audio when extending an existing clip.
+    reference_audio_path: str | None = None
 
     @field_validator("vocal_mode", mode="before")
     @classmethod

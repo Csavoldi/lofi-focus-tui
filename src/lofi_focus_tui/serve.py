@@ -31,6 +31,7 @@ POST /playback/seek      body: ``{"seconds": float}``
 POST /playback/loop      toggle looping
 POST /history/play       body: ``{"session_id": str}``
 POST /history/rerun      body: ``{"session_id": str, "duration_minutes": int}``
+POST /history/extend     body: ``{"session_id": str, "duration_minutes": int}``
 POST /export             body: ``{"directory": str}``
 POST /shutdown           graceful daemon shutdown
 
@@ -228,6 +229,7 @@ class ServeHandler(BaseHTTPRequestHandler):
                 "/playback/loop": self._toggle_loop,
                 "/history/play": self._play_history,
                 "/history/rerun": self._rerun,
+                "/history/extend": self._extend,
                 "/export": self._export,
                 "/skins/select": self._skins_select,
                 "/skins/import": self._skins_import,
@@ -304,6 +306,29 @@ class ServeHandler(BaseHTTPRequestHandler):
             raise ServeError("duration_minutes must be an integer")
         request = self.manager.build_rerun_request(session_id, minutes)
         status = self.manager.start_session(request)
+        self._send_json(
+            {
+                "ok": True,
+                "status": status.model_dump(mode="json"),
+                "request": request.model_dump(mode="json"),
+            }
+        )
+
+    def _extend(self) -> None:
+        body = self._body()
+        session_id = str(body.get("session_id", "")).strip()
+        if not session_id:
+            raise ServeError("session_id is required")
+        try:
+            minutes = int(body.get("duration_minutes", 0))
+        except (TypeError, ValueError):
+            raise ServeError("duration_minutes must be an integer")
+        if minutes < 5 or minutes > 240:
+            raise ServeError("duration_minutes must be between 5 and 240")
+        try:
+            status, request = self.manager.extend_session(session_id, minutes)
+        except (ValueError, FileNotFoundError) as exc:
+            raise ServeError(str(exc), 400)
         self._send_json(
             {
                 "ok": True,
