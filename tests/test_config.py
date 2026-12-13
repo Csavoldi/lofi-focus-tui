@@ -160,6 +160,73 @@ def test_generation_config_to_settings_maps_defaults():
     assert settings.guidance_scale == 7.5
     assert settings.batch_size == 2
     assert settings.seed == 123
+    assert settings.enable_thinking is True
+
+
+def test_generation_config_model_and_audio_request_format_defaults():
+    config = GenerationConfig()
+
+    assert config.model is None
+    assert config.audio_request_format == "wav32"
+
+
+def test_generation_config_model_and_audio_request_format_map_to_settings():
+    config = GenerationConfig(
+        model="ace-step-1.5-base",
+        audio_request_format="wav",
+    )
+
+    settings = config.to_settings()
+
+    assert settings.model == "ace-step-1.5-base"
+    assert settings.audio_request_format == "wav"
+
+
+def test_model_and_audio_request_format_load_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[generation]\nmodel = "ace-step-1.5-base"\naudio_request_format = "wav"\n',
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.generation.model == "ace-step-1.5-base"
+    assert config.generation.audio_request_format == "wav"
+
+
+def test_invalid_audio_request_format_in_toml_raises_validation_error(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[generation]\naudio_request_format = "mp3"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_config(path)
+
+
+def test_generation_config_enable_thinking_defaults_true():
+    assert GenerationConfig().enable_thinking is True
+
+
+def test_enable_thinking_loads_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[generation]\nenable_thinking = false\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.generation.enable_thinking is False
+    assert config.generation.to_settings().enable_thinking is False
+
+
+def test_generation_config_enable_thinking_maps_to_settings():
+    settings = GenerationConfig(enable_thinking=False).to_settings()
+
+    assert settings.enable_thinking is False
 
 
 def test_remote_execution_config_sections_load_from_toml(tmp_path):

@@ -1,0 +1,934 @@
+//! Rendering: panels, animated equalizer, progress/volume bars, modals.
+
+use ratatui::{
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+
+use crate::app::{App, Modal, ToastKind, EQ_BARS, EXPORT_DEFAULT_DIR};
+use crate::theme::Palette;
+
+const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+const KEYBAR_SETUP: [(&str, &str); 11] = [
+    ("s", "start"),
+    ("space", "pause"),
+    ("x", "stop"),
+    ("i", "prompt"),
+    ("v", "mode"),
+    ("1", "focus"),
+    ("p", "preset"),
+    ("2", "duration"),
+    ("3", "energy"),
+    ("4", "style"),
+    ("5", "vibe"),
+];
+
+const KEYBAR_PLAYBACK: [(&str, &str); 12] = [
+    ("t", "theme"),
+    ("[ ]", "volume"),
+    (", .", "seek"),
+    ("0", "restart"),
+    ("l", "loop"),
+    ("f", "star"),
+    ("e", "export"),
+    ("o", "history"),
+    ("y", "rerun"),
+    ("h", "guide"),
+    ("q", "quit"),
+    ("esc", "close"),
+];
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    if area.width < 64 || area.height < 18 {
+        render_too_small(frame, area);
+        return;
+    }
+    render_base(frame, app, area);
+    if app.modal != Modal::None {
+        render_modal(frame, app, area);
+    }
+}
+
+fn render_base(frame: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1), // header
+        Constraint::Length(7), // now playing
+        Constraint::Min(5),    // session | recent
+        Constraint::Length(1), // toast line
+        Constraint::Length(2), // keybar
+    ])
+    .split(area);
+
+    render_header(frame, app, chunks[0]);
+    render_now_playing(frame, app, chunks[1]);
+    let middle =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).split(chunks[2]);
+    render_session(frame, app, middle[0]);
+    render_recent(frame, app, middle[1]);
+    render_toast_line(frame, app, chunks[3]);
+    render_keybar(frame, app, chunks[4]);
+}
+
+fn panel(title: &str, palette: Palette) -> Block<'static> {
+    Block::new()
+        .title(Line::from(Span::styled(
+            format!(" {title} "),
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(palette.label))
+}
+
+fn inner_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    }
+}
+
+// ---------------------------------------------------------------- header
+
+fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let left = Paragraph::new(Line::from(vec![
+        Span::styled(
+            "♫ LOFI FOCUS",
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}", app.theme_name()),
+            Style::new().fg(palette.desc),
+        ),
+    ]));
+    frame.render_widget(left, area);
+
+    let generating = app.status.is_generating();
+    let dot = if app.daemon_down {
+        palette.error
+    } else {
+        palette.state_color(&app.status.state)
+    };
+    let mut right_spans = vec![Span::styled(
+        format!("{} ", app.status.backend),
+        Style::new().fg(palette.desc),
+    )];
+    if generating || app.busy {
+        right_spans.push(Span::styled(
+            format!("{} ", SPINNER[(app.now() * 10.0) as usize % SPINNER.len()]),
+            Style::new().fg(palette.info),
+        ));
+    }
+    right_spans.push(Span::styled("● ", Style::new().fg(dot)));
+    right_spans.push(Span::styled(
+        app.status.state.clone(),
+        Style::new().fg(dot).add_modifier(Modifier::BOLD),
+    ));
+    let right =
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
+    frame.render_widget(right, area);
+}
+
+// ----------------------------------------------------------- now playing
+
+fn render_now_playing(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let block = panel("now playing", palette);
+    frame.render_widget(block, area);
+    let inner = inner_rect(area);
+    let rows = Layout::vertical([Constraint::Length(1); 5]).split(inner);
+
+    frame.render_widget(track_line(app), rows[0]);
+    frame.render_widget(Paragraph::new(eq_line(app, rows[1].width as usize)), rows[1]);
+    frame.render_widget(
+        Paragraph::new(progress_line(app, rows[2].width as usize)),
+        rows[2],
+    );
+    frame.render_widget(Paragraph::new(info_line(app)), rows[3]);
+    frame.render_widget(
+        Paragraph::new(message_line(app)).wrap(Wrap { trim: false }),
+        rows[4],
+    );
+}
+
+fn track_line(app: &App) -> Paragraph<'static> {
+    let palette = app.palette;
+    let pick = |items: &Vec<crate::api::OptionItem>, idx: usize| -> String {
+        items
+            .get(idx)
+            .map(|item| item.value.clone())
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let preset = pick(&app.options.preset, app.sel.preset);
+    let focus = pick(&app.options.focus, app.sel.focus);
+    let duration = app
+        .options
+        .durations
+        .get(app.sel.duration)
+        .copied()
+        .unwrap_or(0);
+    Paragraph::new(Line::from(vec![
+        Span::styled("♪ ", Style::new().fg(palette.accent)),
+        Span::styled(
+            preset,
+            Style::new()
+                .fg(palette.value)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::new().fg(palette.label)),
+        Span::styled(focus, Style::new().fg(palette.value)),
+        Span::styled(" · ", Style::new().fg(palette.label)),
+        Span::styled(format!("{duration} min"), Style::new().fg(palette.value)),
+        Span::styled(" · ", Style::new().fg(palette.label)),
+        Span::styled(
+            app.vocal_mode.as_str().to_string(),
+            Style::new().fg(palette.desc),
+        ),
+    ]))
+}
+
+fn eq_line(app: &App, width: usize) -> Line<'static> {
+    let palette = app.palette;
+    let mut spans = Vec::with_capacity(width);
+    for i in 0..width {
+        let src = if width > EQ_BARS {
+            i * EQ_BARS / width
+        } else {
+            i
+        };
+        let h = app.eq_height(src) as usize;
+        let color = match app.status.state.as_str() {
+            "paused" => palette.desc,
+            _ if h >= 6 => palette.accent,
+            _ if h >= 3 => palette.info,
+            _ => palette.label,
+        };
+        spans.push(Span::styled(
+            EQ_RAMP[h].to_string(),
+            Style::new().fg(color),
+        ));
+    }
+    Line::from(spans)
+}
+
+pub fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+fn progress_line(app: &App, width: usize) -> Line<'static> {
+    let palette = app.palette;
+    let (frac, left_label, right_label) = if app.status.is_generating() {
+        let frac = app.status.progress.clamp(0.0, 1.0);
+        (
+            frac,
+            "gen".to_string(),
+            format!("{:>3}%", (frac * 100.0).round() as u32),
+        )
+    } else if app.status.duration_seconds > 0.0 {
+        let pos = app.display_position();
+        let dur = app.status.duration_seconds;
+        (
+            (pos / dur).clamp(0.0, 1.0),
+            clock(pos),
+            clock(dur),
+        )
+    } else {
+        (0.0, "--:--".to_string(), "--:--".to_string())
+    };
+    let bar_w = width.saturating_sub(16).max(6);
+    let filled = ((frac * bar_w as f64).round() as usize).min(bar_w);
+    let empties = bar_w - filled;
+
+    let mut spans = vec![Span::styled(
+        format!("{left_label} "),
+        Style::new().fg(palette.value),
+    )];
+    for _ in 0..filled {
+        spans.push(Span::styled("█", Style::new().fg(palette.accent)));
+    }
+    if empties > 0 {
+        spans.push(Span::styled("●", Style::new().fg(palette.info)));
+        for _ in 1..empties {
+            spans.push(Span::styled("░", Style::new().fg(palette.desc)));
+        }
+    }
+    spans.push(Span::styled(
+        format!(" {right_label}"),
+        Style::new().fg(palette.desc),
+    ));
+    Line::from(spans)
+}
+
+fn info_line(app: &App) -> Line<'static> {
+    let palette = app.palette;
+    let vol = app.status.volume.clamp(0.0, 1.0);
+    let cells = 10usize;
+    let filled = (vol * cells as f64).round() as usize;
+
+    let mut spans = vec![Span::styled("vol ", Style::new().fg(palette.desc))];
+    for i in 0..cells {
+        let (ch, color) = if i < filled {
+            ("█", palette.value)
+        } else {
+            ("░", palette.desc)
+        };
+        spans.push(Span::styled(ch.to_string(), Style::new().fg(color)));
+    }
+    spans.push(Span::styled(
+        format!(" {:>3}%    ", (vol * 100.0).round()),
+        Style::new().fg(palette.desc),
+    ));
+    spans.push(Span::styled(
+        if app.status.loop_enabled {
+            "loop on"
+        } else {
+            "loop off"
+        },
+        Style::new().fg(if app.status.loop_enabled {
+            palette.ok
+        } else {
+            palette.desc
+        }),
+    ));
+    if app.current_favorite() {
+        spans.push(Span::styled(
+            "    ★ favorited",
+            Style::new().fg(palette.accent),
+        ));
+    }
+    if app.status.chunk_count > 1 {
+        spans.push(Span::styled(
+            format!(
+                "    chunk {}/{})",
+                app.status.chunk_index.max(1),
+                app.status.chunk_count
+            ),
+            Style::new().fg(palette.desc),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn message_line(app: &App) -> Line<'static> {
+    let palette = app.palette;
+    if app.status.state == "error" {
+        return Line::from(Span::styled(
+            format!("✕ {}", app.status.error.as_deref().unwrap_or("generation failed")),
+            Style::new().fg(palette.error),
+        ));
+    }
+    Line::from(Span::styled(
+        app.status.message.clone(),
+        Style::new().fg(palette.desc),
+    ))
+}
+
+// --------------------------------------------------------------- session
+
+fn render_session(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let block = panel("session", palette);
+    frame.render_widget(block, area);
+    let inner = inner_rect(area);
+    let width = inner.width as usize;
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (label, item_idx, items) in [
+        ("focus", app.sel.focus, &app.options.focus),
+        ("preset", app.sel.preset, &app.options.preset),
+        ("energy", app.sel.energy, &app.options.energy),
+        ("style", app.sel.style, &app.options.style),
+        ("vibe", app.sel.vibe, &app.options.vibe),
+    ] {
+        let value = items
+            .get(item_idx)
+            .map(|item| item.value.clone())
+            .unwrap_or_default();
+        let description = items
+            .get(item_idx)
+            .map(|item| item.description.clone())
+            .unwrap_or_default();
+        rows.push(kvp_line(label, &value, &description, palette, width));
+    }
+    rows.push(kvp_line(
+        "duration",
+        &format!(
+            "{} minutes",
+            app.options
+                .durations
+                .get(app.sel.duration)
+                .copied()
+                .unwrap_or(0)
+        ),
+        "",
+        palette,
+        width,
+    ));
+
+    // prompt row: editable draft while editing, committed text otherwise
+    let prompt_label = Span::styled(format!("{:<9}", "prompt"), Style::new().fg(palette.desc));
+    if app.editing {
+        let mut spans = vec![prompt_label];
+        spans.extend(input_spans(&app.prompt_draft, app.cursor, palette));
+        rows.push(Line::from(spans));
+    } else {
+        let text = if app.prompt.is_empty() {
+            "(auto from presets)".to_string()
+        } else {
+            app.prompt.clone()
+        };
+        rows.push(kvp_line("prompt", &text, "", palette, width));
+    }
+    rows.push(kvp_line(
+        "mode",
+        app.vocal_mode.as_str(),
+        if app.vocal_mode == crate::app::VocalMode::Instrumental {
+            "avoid vocals"
+        } else {
+            "vocals allowed"
+        },
+        palette,
+        width,
+    ));
+    if let Some(theme) = app.options.themes.get(app.theme_idx) {
+        rows.push(kvp_line(
+            "theme",
+            &theme.name,
+            &theme.description,
+            palette,
+            width,
+        ));
+    }
+
+    let visible: Vec<Line<'static>> = rows.into_iter().take(inner.height as usize).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn kvp_line(
+    label: &str,
+    value: &str,
+    description: &str,
+    palette: Palette,
+    width: usize,
+) -> Line<'static> {
+    let value_len = value.chars().count();
+    let desc_budget = width.saturating_sub(9 + value_len + 3);
+    let mut spans = vec![
+        Span::styled(format!("{label:<9}"), Style::new().fg(palette.desc)),
+        Span::styled(value.to_string(), Style::new().fg(palette.value)),
+    ];
+    if !description.is_empty() && desc_budget > 1 {
+        spans.push(Span::styled(
+            format!(" — {}", truncate(description, desc_budget.saturating_sub(3))),
+            Style::new().fg(palette.desc),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn input_spans(draft: &str, cursor: usize, palette: Palette) -> Vec<Span<'static>> {
+    let chars: Vec<char> = draft.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let before: String = chars[..cursor].iter().collect();
+    let after: String = chars[cursor..].iter().collect();
+    let mut spans = vec![
+        Span::styled(before, Style::new().fg(palette.value)),
+        Span::styled(
+            "▏",
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::REVERSED),
+        ),
+        Span::styled(after, Style::new().fg(palette.value)),
+    ];
+    if cursor == chars.len() {
+        // keep a visible block at end-of-text
+        spans[1] = Span::styled(
+            " ",
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::REVERSED),
+        );
+    }
+    spans
+}
+
+// ---------------------------------------------------------------- recent
+
+fn render_recent(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let block = panel("recent", palette);
+    frame.render_widget(block, area);
+    let inner = inner_rect(area);
+    let height = inner.height as usize;
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for record in app.records.iter().take(height) {
+        let active = app
+            .status
+            .active_session_id
+            .as_deref()
+            .is_some_and(|id| id == record.session_id);
+        let marker = if active { "▶ " } else { "  " };
+        let star = if record.favorite { "★ " } else { "  " };
+        rows.push(Line::from(vec![
+            Span::styled(
+                marker.to_string(),
+                Style::new().fg(if active { palette.ok } else { palette.desc }),
+            ),
+            Span::styled(
+                star.to_string(),
+                Style::new().fg(if record.favorite {
+                    palette.accent
+                } else {
+                    palette.desc
+                }),
+            ),
+            Span::styled(record.short_id(), Style::new().fg(palette.value)),
+            Span::styled(
+                format!(" {} · {}m", record.preset, record.minutes()),
+                Style::new().fg(palette.desc),
+            ),
+        ]));
+    }
+    if rows.is_empty() {
+        for label in app.status.recent_sessions.iter().take(height) {
+            rows.push(Line::from(Span::styled(
+                label.clone(),
+                Style::new().fg(palette.desc),
+            )));
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Line::from(Span::styled(
+            "(no sessions yet)",
+            Style::new().fg(palette.desc),
+        )));
+    }
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+// ---------------------------------------------------------- toast + keys
+
+fn render_toast_line(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let Some(toast) = app.toasts.last() else {
+        return;
+    };
+    let (glyph, color) = match toast.kind {
+        ToastKind::Info => ("ℹ", palette.info),
+        ToastKind::Ok => ("✓", palette.ok),
+        ToastKind::Err => ("✕", palette.error),
+    };
+    let line = Line::from(vec![
+        Span::styled(format!("{glyph} "), Style::new().fg(color)),
+        Span::styled(truncate(&toast.msg, area.width as usize), Style::new().fg(color)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_keybar(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let rows = Layout::vertical([Constraint::Length(1); 2]).split(area);
+    frame.render_widget(
+        Paragraph::new(truncate_line(
+            keybar_line(&KEYBAR_SETUP, palette),
+            rows[0].width as usize,
+        )),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(truncate_line(
+            keybar_line(&KEYBAR_PLAYBACK, palette),
+            rows[1].width as usize,
+        )),
+        rows[1],
+    );
+}
+
+fn keybar_line(pairs: &[(&str, &str)], palette: Palette) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, (key, label)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::new().fg(palette.label)));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::new().fg(palette.desc),
+        ));
+    }
+    Line::from(spans)
+}
+
+// ---------------------------------------------------------------- modals
+
+fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let palette = app.palette;
+    let (title, lines, hint) = match app.modal {
+        Modal::Guide { scroll } => {
+            let lines = guide_lines(app);
+            let visible = window(&lines, scroll, area.height as usize);
+            (
+                "option guide".to_string(),
+                visible,
+                "↑/↓ scroll · esc close".to_string(),
+            )
+        }
+        Modal::History { rerun } => (
+            if rerun { "rerun a saved session" } else { "play a saved session" }.to_string(),
+            history_lines(app, rerun),
+            "number picks · esc cancels".to_string(),
+        ),
+        Modal::RerunDuration { record } => (
+            "rerun duration".to_string(),
+            rerun_duration_lines(app, record),
+            "enter = longer rerun · number chooses · esc cancels".to_string(),
+        ),
+        Modal::Export => (
+            "export session".to_string(),
+            export_lines(app),
+            "enter exports · esc cancels".to_string(),
+        ),
+        Modal::None => return,
+    };
+
+    let width = (area.width.saturating_sub(4)).min(90).max(40);
+    let height = ((lines.len() + 4) as u16)
+        .min(area.height.saturating_sub(2))
+        .max(8);
+    let modal_area = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, modal_area);
+
+    let block = Block::new()
+        .title(Line::from(Span::styled(
+            format!(" {title} "),
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(palette.accent));
+    frame.render_widget(block, modal_area);
+
+    let inner = inner_rect(modal_area);
+    let body_height = inner.height.saturating_sub(1) as usize;
+    let body: Vec<Line<'static>> = lines.into_iter().take(body_height).collect();
+    frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
+
+    let hint_area = Rect {
+        x: inner.x,
+        y: inner.y + body_height as u16,
+        width: inner.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(&hint, hint_area.width as usize),
+            Style::new().fg(palette.desc),
+        ))),
+        hint_area,
+    );
+}
+
+fn guide_lines(app: &App) -> Vec<Line<'static>> {
+    let palette = app.palette;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let section = |title: &str, lines: &mut Vec<Line<'static>>| {
+        lines.push(Line::from(Span::styled(
+            format!("{title}:"),
+            Style::new()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    };
+    let item = |value: &str, description: &str, lines: &mut Vec<Line<'static>>| {
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::new().fg(palette.desc)),
+            Span::styled(value.to_string(), Style::new().fg(palette.value)),
+            Span::styled(
+                format!(" — {description}"),
+                Style::new().fg(palette.desc),
+            ),
+        ]));
+    };
+
+    section("focus", &mut lines);
+    for option in &app.options.focus {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("music presets", &mut lines);
+    for option in &app.options.preset {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("energy", &mut lines);
+    for option in &app.options.energy {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("style", &mut lines);
+    for option in &app.options.style {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("vibe (5 cycles)", &mut lines);
+    for option in &app.options.vibe {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("themes (t cycles)", &mut lines);
+    for theme in &app.options.themes {
+        item(&theme.name, &theme.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("default export dir: {EXPORT_DEFAULT_DIR}"),
+        Style::new().fg(palette.desc),
+    )));
+    lines
+}
+
+fn history_lines(app: &App, rerun: bool) -> Vec<Line<'static>> {
+    let palette = app.palette;
+    let verb = if rerun { "rerun" } else { "play" };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.records.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(no sessions yet)",
+            Style::new().fg(palette.desc),
+        )));
+        return lines;
+    }
+    for (idx, record) in app.records.iter().enumerate().take(9) {
+        let star = if record.favorite { " ★" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<2}", idx + 1),
+                Style::new()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}  ", record.date()),
+                Style::new().fg(palette.desc),
+            ),
+            Span::styled(record.short_id(), Style::new().fg(palette.value)),
+            Span::styled(
+                format!(
+                    "  {} · {} · {}m{}  [{}]",
+                    record.preset,
+                    record.focus,
+                    record.minutes(),
+                    star,
+                    verb
+                ),
+                Style::new().fg(palette.desc),
+            ),
+        ]));
+    }
+    lines
+}
+
+fn rerun_duration_lines(app: &App, record: usize) -> Vec<Line<'static>> {
+    let palette = app.palette;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let Some(record_item) = app.records.get(record) else {
+        return lines;
+    };
+    let original = record_item.minutes();
+    lines.push(Line::from(vec![
+        Span::styled(record_item.short_id(), Style::new().fg(palette.value)),
+        Span::styled(
+            format!("  {} · {}m original", record_item.preset, original),
+            Style::new().fg(palette.desc),
+        ),
+    ]));
+    lines.push(Line::from(""));
+    for (idx, duration) in app.options.durations.iter().enumerate() {
+        let minutes = *duration as i64;
+        let marker = if minutes == original {
+            "  ← original"
+        } else if minutes > original {
+            "  ← longer rerun"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<2}", idx + 1),
+                Style::new()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{minutes:>3} min{marker}"),
+                Style::new().fg(palette.value),
+            ),
+        ]));
+    }
+    lines
+}
+
+fn export_lines(app: &App) -> Vec<Line<'static>> {
+    let palette = app.palette;
+    vec![
+        Line::from(Span::styled(
+            "Copy the current session's audio + metadata to:",
+            Style::new().fg(palette.desc),
+        )),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "dir  ",
+            Style::new().fg(palette.desc),
+        )]
+        .into_iter()
+        .chain(input_spans(&app.export_draft, app.export_cursor, palette))
+        .collect::<Vec<_>>()),
+        Line::from(""),
+        Line::from(Span::styled(
+            "~ expands to your home directory",
+            Style::new().fg(palette.desc),
+        )),
+    ]
+}
+
+// ------------------------------------------------------------- utilities
+
+fn window(lines: &[Line<'static>], scroll: usize, height: usize) -> Vec<Line<'static>> {
+    let scroll = scroll.min(lines.len().saturating_sub(1));
+    lines
+        .iter()
+        .skip(scroll)
+        .take(height.saturating_sub(1))
+        .cloned()
+        .collect()
+}
+
+pub fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let cut: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+fn truncate_line(line: Line<'static>, width: usize) -> Line<'static> {
+    let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= width {
+        return line;
+    }
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for span in line.spans {
+        let len = span.content.chars().count();
+        if used + len <= width {
+            used += len;
+            out.push(span);
+        } else {
+            let take = width.saturating_sub(used);
+            if take > 0 {
+                let text: String = span.content.chars().take(take.saturating_sub(1)).collect();
+                out.push(Span::styled(
+                    format!("{text}…"),
+                    span.style,
+                ));
+            }
+            break;
+        }
+    }
+    Line::from(out)
+}
+
+fn render_too_small(frame: &mut Frame, area: Rect) {
+    let palette = Palette::fallback();
+    let text = format!(
+        "terminal too small — need at least 64×18 (now {}×{})\nq quits",
+        area.width, area.height
+    );
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .style(Style::new().fg(palette.desc));
+    frame.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(clock(0.0), "0:00");
+        assert_eq!(clock(65.0), "1:05");
+        assert_eq!(clock(59.9), "0:59");
+        assert_eq!(clock(3661.0), "1:01:01");
+        assert_eq!(clock(-5.0), "0:00");
+    }
+
+    #[test]
+    fn truncate_adds_ellipsis() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello", 4), "hel…");
+        assert_eq!(truncate("hello", 0), "");
+    }
+
+    #[test]
+    fn truncate_line_respects_width() {
+        let line = Line::from(vec![
+            Span::raw("aaaa"),
+            Span::raw("bbbb"),
+            Span::raw("cccc"),
+        ]);
+        let cut = truncate_line(line, 7);
+        let total: usize = cut.spans.iter().map(|s| s.content.chars().count()).sum();
+        assert_eq!(total, 7);
+    }
+
+    #[test]
+    fn window_clamps_scroll() {
+        let lines: Vec<Line<'static>> = (0..5).map(|i| Line::from(format!("line {i}"))).collect();
+        let view = window(&lines, 999, 3);
+        // clamped scroll shows the last lines; height-1 rows because the hint takes one
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].spans[0].content, "line 4");
+        let view = window(&lines, 0, 3);
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].spans[0].content, "line 0");
+    }
+}

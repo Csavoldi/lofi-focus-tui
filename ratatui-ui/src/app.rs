@@ -1,0 +1,877 @@
+//! Application state: selection, modals, toasts, key handling, command dispatch.
+
+use std::sync::mpsc::Sender;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{json, Value};
+
+use crate::api::{OptionItem, OptionsPayload, Record, Status};
+use crate::theme::Palette;
+
+pub const EQ_BARS: usize = 96;
+pub const MAX_PROMPT: usize = 512;
+pub const EXPORT_DEFAULT_DIR: &str = "~/Music/lofi-focus-tui";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VocalMode {
+    Instrumental,
+    Vocals,
+}
+
+impl VocalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Instrumental => "instrumental",
+            Self::Vocals => "vocals",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Instrumental => Self::Vocals,
+            Self::Vocals => Self::Instrumental,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modal {
+    None,
+    Guide { scroll: usize },
+    History { rerun: bool },
+    RerunDuration { record: usize },
+    Export,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Ok,
+    Err,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub msg: String,
+    pub kind: ToastKind,
+    pub expires: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Start(Value),
+    Pause,
+    Resume,
+    Stop,
+    Restart,
+    Volume(f64),
+    Seek(f64),
+    ToggleLoop,
+    ToggleFavorite,
+    PlayHistory(String),
+    Rerun(String, i32),
+    Export(String),
+    RefreshHistory,
+    Ping,
+}
+
+#[derive(Debug)]
+pub enum InMsg {
+    Status(Result<Status, String>),
+    Records(Vec<Record>),
+    Toast(String, ToastKind),
+    RerunApplied(Value),
+    FavoriteToggled(bool),
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Selection {
+    pub focus: usize,
+    pub preset: usize,
+    pub duration: usize,
+    pub energy: usize,
+    pub style: usize,
+    pub vibe: usize,
+}
+
+pub struct App {
+    pub status: Status,
+    pub status_at: std::time::Instant,
+    pub daemon_down: bool,
+    pub options: OptionsPayload,
+    pub palette: Palette,
+    pub theme_idx: usize,
+    pub sel: Selection,
+    pub prompt: String,
+    pub editing: bool,
+    pub prompt_draft: String,
+    pub cursor: usize,
+    pub vocal_mode: VocalMode,
+    pub modal: Modal,
+    pub records: Vec<Record>,
+    pub export_draft: String,
+    pub export_cursor: usize,
+    pub toasts: Vec<Toast>,
+    pub busy: bool,
+    pub should_quit: bool,
+    pub t0: std::time::Instant,
+    pub eq_snapshot: [u8; EQ_BARS],
+    last_state: String,
+}
+
+impl App {
+    pub fn new(options: OptionsPayload) -> Self {
+        let theme_idx = options
+            .themes
+            .iter()
+            .position(|theme| theme.name == options.default_theme)
+            .unwrap_or(0);
+        let palette = options
+            .themes
+            .get(theme_idx)
+            .map(Palette::from_spec)
+            .unwrap_or_else(Palette::fallback);
+        Self {
+            status: Status::connecting(),
+            status_at: std::time::Instant::now(),
+            daemon_down: false,
+            options,
+            palette,
+            theme_idx,
+            sel: Selection::default(),
+            prompt: String::new(),
+            editing: false,
+            prompt_draft: String::new(),
+            cursor: 0,
+            vocal_mode: VocalMode::Instrumental,
+            modal: Modal::None,
+            records: Vec::new(),
+            export_draft: EXPORT_DEFAULT_DIR.to_string(),
+            export_cursor: EXPORT_DEFAULT_DIR.chars().count(),
+            toasts: Vec::new(),
+            busy: false,
+            should_quit: false,
+            t0: std::time::Instant::now(),
+            eq_snapshot: [1; EQ_BARS],
+            last_state: String::new(),
+        }
+    }
+
+    /// Resolves default selection indices once options are known.
+    pub fn init_selection(&mut self) {
+        self.sel.focus = index_of_items(&self.options.focus, "deep_work");
+        self.sel.preset = index_of_items(&self.options.preset, "classic_lofi");
+        self.sel.duration = self
+            .options
+            .durations
+            .iter()
+            .position(|d| *d == 30)
+            .unwrap_or(0);
+        self.sel.energy = index_of_items(&self.options.energy, "steady");
+        self.sel.style = index_of_items(&self.options.style, "lofi, neo_soul");
+        self.sel.vibe = index_of_items(&self.options.vibe, "auto");
+    }
+
+    pub fn now(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    pub fn theme_name(&self) -> String {
+        self.options
+            .themes
+            .get(self.theme_idx)
+            .map(|theme| theme.name.clone())
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn cycle_theme(&mut self) {
+        if self.options.themes.is_empty() {
+            return;
+        }
+        self.theme_idx = (self.theme_idx + 1) % self.options.themes.len();
+        self.palette = Palette::from_spec(&self.options.themes[self.theme_idx]);
+        self.toast(format!("theme: {}", self.theme_name()), ToastKind::Info);
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        let expires = self.now() + 4.0;
+        self.toasts.push(Toast {
+            msg: msg.into(),
+            kind,
+            expires,
+        });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn expire_toasts(&mut self) {
+        let now = self.now();
+        self.toasts.retain(|toast| toast.expires > now);
+    }
+
+    pub fn apply_status(&mut self, status: Status) {
+        self.status = status;
+        self.status_at = std::time::Instant::now();
+        self.daemon_down = false;
+    }
+
+    pub fn status_err(&mut self, err: String) {
+        if !self.daemon_down {
+            self.daemon_down = true;
+            self.toast(format!("lofi-serve unreachable: {err}"), ToastKind::Err);
+        }
+    }
+
+    /// Position smoothed between polls while playing.
+    pub fn display_position(&self) -> f64 {
+        let base = self.status.position_seconds;
+        if self.status.state == "playing" && self.status.duration_seconds > 0.0 {
+            let extra = self.status_at.elapsed().as_secs_f64();
+            (base + extra).min(self.status.duration_seconds)
+        } else {
+            base
+        }
+    }
+
+    pub fn current_favorite(&self) -> bool {
+        let active = self.status.active_session_id.as_deref();
+        active.is_some()
+            && self
+                .records
+                .iter()
+                .any(|record| Some(record.session_id.as_str()) == active && record.favorite)
+    }
+
+    /// Live equalizer height for bar `i` (0..=7), driven by layered sines.
+    pub fn eq_live(&self, i: usize) -> u8 {
+        let t = self.now();
+        let x = i as f64;
+        let v = 3.5
+            + 2.6 * (t * 1.7 + x * 0.55).sin() * (t * 0.9 + x * 0.23).cos()
+            + 1.4 * (t * 2.6 + x * 1.13).sin();
+        v.clamp(0.0, 7.0).round() as u8
+    }
+
+    pub fn eq_height(&self, i: usize) -> u8 {
+        let state = self.status.state.as_str();
+        let h = match state {
+            "playing" => self.eq_live(i),
+            "paused" => self.eq_snapshot.get(i).copied().unwrap_or(1),
+            "planning" | "generating" => {
+                let v = 2.0 + 1.6 * (self.now() * 0.8 + i as f64 * 0.4).sin();
+                v.clamp(0.0, 7.0).round() as u8
+            }
+            _ => 1,
+        };
+        h.min(7)
+    }
+
+    pub fn update_eq_snapshot(&mut self) {
+        if self.status.state != "playing" {
+            return;
+        }
+        for i in 0..EQ_BARS {
+            self.eq_snapshot[i] = self.eq_live(i);
+        }
+    }
+
+    pub fn style_value(&self) -> String {
+        self.options
+            .style
+            .get(self.sel.style)
+            .map(|item| item.value.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn parse_style_tags(style: &str) -> Vec<String> {
+        style
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn start_payload(&self) -> Value {
+        let pick = |items: &[OptionItem], idx: usize| -> String {
+            items
+                .get(idx)
+                .map(|item| item.value.clone())
+                .unwrap_or_default()
+        };
+        json!({
+            "focus": pick(&self.options.focus, self.sel.focus),
+            "preset": pick(&self.options.preset, self.sel.preset),
+            "duration_minutes": self.options.durations.get(self.sel.duration).copied().unwrap_or(30),
+            "energy": pick(&self.options.energy, self.sel.energy),
+            "style_tags": Self::parse_style_tags(&self.style_value()),
+            "avoid_tags": if self.vocal_mode == VocalMode::Instrumental {
+                vec!["vocals"]
+            } else {
+                vec![]
+            },
+            "prompt": self.prompt,
+            "vocal_mode": self.vocal_mode.as_str(),
+            "vibe": pick(&self.options.vibe, self.sel.vibe),
+            "device_preference": "auto",
+        })
+    }
+
+    pub fn cycle_idx(len: usize, current: usize, delta: i32) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let value = current as i64 + delta as i64;
+        value.rem_euclid(len as i64) as usize
+    }
+
+    pub fn next_longer_duration(&self, minutes: i64) -> i32 {
+        self.options
+            .durations
+            .iter()
+            .copied()
+            .find(|d| *d as i64 > minutes)
+            .unwrap_or_else(|| *self.options.durations.last().unwrap_or(&30))
+    }
+
+    fn send(&mut self, tx: &Sender<Command>, cmd: Command) {
+        self.busy = true;
+        let _ = tx.send(cmd);
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+        if self.editing {
+            self.on_prompt_key(key);
+            return;
+        }
+        match self.modal {
+            Modal::Guide { scroll } => return self.on_guide_key(key, scroll),
+            Modal::History { rerun } => return self.on_history_key(key, rerun, tx),
+            Modal::RerunDuration { record } => return self.on_rerun_key(key, record, tx),
+            Modal::Export => return self.on_export_key(key, tx),
+            Modal::None => {}
+        }
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('i') => self.begin_edit(),
+            KeyCode::Char('v') => self.vocal_mode = self.vocal_mode.toggle(),
+            KeyCode::Char('s') => {
+                let payload = self.start_payload();
+                self.send(tx, Command::Start(payload));
+            }
+            KeyCode::Char(' ') => self.on_space(tx),
+            KeyCode::Char('x') => self.send(tx, Command::Stop),
+            KeyCode::Char('r') => {
+                self.send(tx, Command::RefreshHistory);
+                self.send(tx, Command::Ping);
+            }
+            KeyCode::Char('1') => self.sel.focus = Self::cycle_idx(self.options.focus.len(), self.sel.focus, 1),
+            KeyCode::Char('p') => self.sel.preset = Self::cycle_idx(self.options.preset.len(), self.sel.preset, 1),
+            KeyCode::Char('2') => self.sel.duration = Self::cycle_idx(self.options.durations.len(), self.sel.duration, 1),
+            KeyCode::Char('3') => self.sel.energy = Self::cycle_idx(self.options.energy.len(), self.sel.energy, 1),
+            KeyCode::Char('4') => self.sel.style = Self::cycle_idx(self.options.style.len(), self.sel.style, 1),
+            KeyCode::Char('5') => self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, 1),
+            KeyCode::Char('t') => self.cycle_theme(),
+            KeyCode::Char('[') => self.send(tx, Command::Volume(-0.1)),
+            KeyCode::Char(']') => self.send(tx, Command::Volume(0.1)),
+            KeyCode::Char(',') => self.send(tx, Command::Seek(-10.0)),
+            KeyCode::Char('.') => self.send(tx, Command::Seek(10.0)),
+            KeyCode::Char('0') => self.send(tx, Command::Restart),
+            KeyCode::Char('l') => self.send(tx, Command::ToggleLoop),
+            KeyCode::Char('f') => self.send(tx, Command::ToggleFavorite),
+            KeyCode::Char('e') => {
+                self.export_draft = EXPORT_DEFAULT_DIR.to_string();
+                self.export_cursor = EXPORT_DEFAULT_DIR.chars().count();
+                self.modal = Modal::Export;
+            }
+            KeyCode::Char('o') => self.open_history(tx),
+            KeyCode::Char('y') => self.open_rerun(tx),
+            KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
+            _ => {}
+        }
+    }
+
+    fn on_space(&mut self, tx: &Sender<Command>) {
+        match self.status.state.as_str() {
+            "paused" => self.send(tx, Command::Resume),
+            "ready" => self.send(tx, Command::Restart),
+            _ => self.send(tx, Command::Pause),
+        }
+    }
+
+    fn open_history(&mut self, tx: &Sender<Command>) {
+        if self.records.is_empty() {
+            self.send(tx, Command::RefreshHistory);
+            self.toast("no previous sessions in history yet", ToastKind::Info);
+            return;
+        }
+        self.modal = Modal::History { rerun: false };
+    }
+
+    fn open_rerun(&mut self, tx: &Sender<Command>) {
+        if self.records.is_empty() {
+            self.send(tx, Command::RefreshHistory);
+            self.toast("no previous sessions in history yet", ToastKind::Info);
+            return;
+        }
+        self.modal = Modal::History { rerun: true };
+    }
+
+    fn begin_edit(&mut self) {
+        self.prompt_draft = self.prompt.clone();
+        self.cursor = self.prompt_draft.chars().count();
+        self.editing = true;
+    }
+
+    fn on_prompt_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.editing = false,
+            KeyCode::Enter => {
+                self.prompt = self.prompt_draft.clone();
+                self.editing = false;
+            }
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    let byte = self.byte_index(self.cursor - 1);
+                    self.prompt_draft.remove(byte);
+                    self.cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if self.cursor < self.prompt_draft.chars().count() {
+                    let byte = self.byte_index(self.cursor);
+                    self.prompt_draft.remove(byte);
+                }
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                if self.cursor < self.prompt_draft.chars().count() {
+                    self.cursor += 1;
+                }
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.prompt_draft.chars().count(),
+            KeyCode::Char(c) => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.prompt_draft.chars().count() < MAX_PROMPT
+                {
+                    let byte = self.byte_index(self.cursor);
+                    self.prompt_draft.insert(byte, c);
+                    self.cursor += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.prompt_draft
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.prompt_draft.len())
+    }
+
+    fn on_guide_key(&mut self, key: KeyEvent, scroll: usize) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h') => self.modal = Modal::None,
+            KeyCode::Down | KeyCode::Char('j') => self.modal = Modal::Guide { scroll: scroll + 1 },
+            KeyCode::Up | KeyCode::Char('k') => self.modal = Modal::Guide { scroll: scroll.saturating_sub(1) },
+            KeyCode::PageDown => self.modal = Modal::Guide { scroll: scroll + 10 },
+            KeyCode::PageUp => self.modal = Modal::Guide { scroll: scroll.saturating_sub(10) },
+            KeyCode::Char('q') => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn on_history_key(&mut self, key: KeyEvent, rerun: bool, tx: &Sender<Command>) {
+        match key.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                let idx = c as usize - '1' as usize;
+                if self.records.get(idx).is_some() {
+                    self.modal = if rerun {
+                        Modal::RerunDuration { record: idx }
+                    } else {
+                        Modal::None
+                    };
+                    if !rerun {
+                        if let Some(record) = self.records.get(idx).cloned() {
+                            self.send(tx, Command::PlayHistory(record.session_id));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_rerun_key(&mut self, key: KeyEvent, record: usize, tx: &Sender<Command>) {
+        match key.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Enter => {
+                if let Some(record_item) = self.records.get(record) {
+                    let minutes = record_item.minutes();
+                    let session_id = record_item.session_id.clone();
+                    let longer = self.next_longer_duration(minutes);
+                    self.modal = Modal::None;
+                    self.send(tx, Command::Rerun(session_id, longer));
+                }
+            }
+            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                let idx = c as usize - '1' as usize;
+                if let (Some(record_item), Some(&minutes)) =
+                    (self.records.get(record), self.options.durations.get(idx))
+                {
+                    let session_id = record_item.session_id.clone();
+                    self.modal = Modal::None;
+                    self.send(tx, Command::Rerun(session_id, minutes));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_export_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        match key.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Enter => {
+                let directory = self.export_draft.trim().to_string();
+                if directory.is_empty() {
+                    self.toast("export directory is empty", ToastKind::Err);
+                    return;
+                }
+                self.modal = Modal::None;
+                self.send(tx, Command::Export(directory));
+            }
+            KeyCode::Backspace => {
+                if self.export_cursor > 0 {
+                    let byte = self.export_byte_index(self.export_cursor - 1);
+                    self.export_draft.remove(byte);
+                    self.export_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if self.export_cursor < self.export_draft.chars().count() {
+                    let byte = self.export_byte_index(self.export_cursor);
+                    self.export_draft.remove(byte);
+                }
+            }
+            KeyCode::Left => self.export_cursor = self.export_cursor.saturating_sub(1),
+            KeyCode::Right => {
+                if self.export_cursor < self.export_draft.chars().count() {
+                    self.export_cursor += 1;
+                }
+            }
+            KeyCode::Char(c) => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.export_draft.chars().count() < 256
+                {
+                    let byte = self.export_byte_index(self.export_cursor);
+                    self.export_draft.insert(byte, c);
+                    self.export_cursor += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn export_byte_index(&self, char_idx: usize) -> usize {
+        self.export_draft
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.export_draft.len())
+    }
+
+    /// Syncs the selection UI from a rerun request echoed by the daemon.
+    pub fn apply_rerun_request(&mut self, request: &Value) {
+        let set_idx = |idx: &mut usize, items: &[OptionItem], value: &str| {
+            if let Some(pos) = items.iter().position(|item| item.value == value) {
+                *idx = pos;
+            }
+        };
+        if let Some(value) = request.get("focus").and_then(Value::as_str) {
+            set_idx(&mut self.sel.focus, &self.options.focus, value);
+        }
+        if let Some(value) = request.get("preset").and_then(Value::as_str) {
+            set_idx(&mut self.sel.preset, &self.options.preset, value);
+        }
+        if let Some(value) = request.get("energy").and_then(Value::as_str) {
+            set_idx(&mut self.sel.energy, &self.options.energy, value);
+        }
+        if let Some(minutes) = request.get("duration_minutes").and_then(Value::as_i64) {
+            if let Some(pos) = self
+                .options
+                .durations
+                .iter()
+                .position(|d| *d as i64 == minutes)
+            {
+                self.sel.duration = pos;
+            }
+        }
+        if let Some(tags) = request.get("style_tags").and_then(Value::as_array) {
+            let joined = tags
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            set_idx(&mut self.sel.style, &self.options.style, &joined);
+        }
+        if let Some(value) = request.get("vibe").and_then(Value::as_str) {
+            set_idx(&mut self.sel.vibe, &self.options.vibe, value);
+        }
+        if let Some(prompt) = request.get("prompt").and_then(Value::as_str) {
+            self.prompt = prompt.to_string();
+        }
+        if let Some(mode) = request.get("vocal_mode").and_then(Value::as_str) {
+            self.vocal_mode = if mode == "vocals" {
+                VocalMode::Vocals
+            } else {
+                VocalMode::Instrumental
+            };
+        }
+    }
+
+    /// True when the status transitioned into "playing" (refresh history then).
+    pub fn took_playback_transition(&mut self) -> bool {
+        let state = self.status.state.clone();
+        let entered = state == "playing" && self.last_state != "playing";
+        self.last_state = state;
+        entered
+    }
+}
+
+fn index_of_items(items: &[OptionItem], value: &str) -> usize {
+    items
+        .iter()
+        .position(|item| item.value == value)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_options() -> OptionsPayload {
+        serde_json::from_value(json!({
+            "focus": [
+                {"value": "deep_work", "description": "sustained attention"},
+                {"value": "coding", "description": "engineering focus"}
+            ],
+            "preset": [
+                {"value": "classic_lofi", "description": "dusty vinyl", "genre_tags": "lofi", "tempo_range": [70, 85]},
+                {"value": "neo_soul", "description": "warm keys", "genre_tags": "soul", "tempo_range": [60, 80]}
+            ],
+            "energy": [
+                {"value": "low", "description": "sparse"},
+                {"value": "steady", "description": "consistent"}
+            ],
+            "style": [
+                {"value": "lofi, neo_soul", "description": "dusty + warm"},
+                {"value": "jazz", "description": "swing"}
+            ],
+            "vibe": [
+                {"value": "auto", "description": "follows preset"},
+                {"value": "rainy_melancholy", "description": "overcast window rain"},
+                {"value": "midnight_flow", "description": "nocturnal groove"}
+            ],
+            "durations": [5, 25, 30, 45, 60, 90],
+            "themes": [{
+                "name": "city_pop", "description": "neon dusk", "label": "dim", "value": "#e8dcc8",
+                "desc": "#9a8f80", "accent": "#d4a25c", "info": "#7fb3d3", "ok": "#8fbc8f", "error": "#d97757"
+            }, {
+                "name": "paper", "description": "warm minimal", "label": "dim", "value": "#3a3a3a",
+                "desc": "#8a8a8a", "accent": "#c2703d", "info": "#5f87af", "ok": "#6a8f6a", "error": "#b85450"
+            }],
+            "default_theme": "city_pop"
+        }))
+        .unwrap()
+    }
+
+    fn test_app() -> App {
+        let mut app = App::new(test_options());
+        app.init_selection();
+        app
+    }
+
+    #[test]
+    fn selection_defaults_match_textual_app() {
+        let app = test_app();
+        assert_eq!(app.options.focus[app.sel.focus].value, "deep_work");
+        assert_eq!(app.options.preset[app.sel.preset].value, "classic_lofi");
+        assert_eq!(app.options.durations[app.sel.duration], 30);
+        assert_eq!(app.options.energy[app.sel.energy].value, "steady");
+        assert_eq!(app.options.style[app.sel.style].value, "lofi, neo_soul");
+        assert_eq!(app.vocal_mode, VocalMode::Instrumental);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+    }
+
+    #[test]
+    fn cycle_idx_wraps_both_ways() {
+        assert_eq!(App::cycle_idx(4, 3, 1), 0);
+        assert_eq!(App::cycle_idx(4, 0, -1), 3);
+        assert_eq!(App::cycle_idx(1, 0, 5), 0);
+        assert_eq!(App::cycle_idx(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn style_tags_parse() {
+        assert_eq!(App::parse_style_tags("lofi, neo_soul"), vec!["lofi", "neo_soul"]);
+        assert_eq!(App::parse_style_tags("  "), Vec::<String>::new());
+        assert_eq!(App::parse_style_tags("jazz"), vec!["jazz"]);
+    }
+
+    #[test]
+    fn next_longer_duration_picks_and_clamps() {
+        let app = test_app();
+        assert_eq!(app.next_longer_duration(30), 45);
+        assert_eq!(app.next_longer_duration(5), 25);
+        assert_eq!(app.next_longer_duration(90), 90);
+    }
+
+    #[test]
+    fn start_payload_matches_session_request_shape() {
+        let app = test_app();
+        let payload = app.start_payload();
+        assert_eq!(payload["focus"], "deep_work");
+        assert_eq!(payload["preset"], "classic_lofi");
+        assert_eq!(payload["duration_minutes"], 30);
+        assert_eq!(payload["energy"], "steady");
+        assert_eq!(payload["vibe"], "auto");
+        assert_eq!(payload["style_tags"], json!(["lofi", "neo_soul"]));
+        assert_eq!(payload["avoid_tags"], json!(["vocals"]));
+        assert_eq!(payload["vocal_mode"], "instrumental");
+    }
+
+    #[test]
+    fn prompt_editing_inserts_backspaces_and_commits() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        assert!(app.editing);
+        for c in "rain".chars() {
+            app.on_key(key(KeyCode::Char(c)), &tx);
+        }
+        assert_eq!(app.prompt_draft, "rain");
+        app.on_key(key(KeyCode::Backspace), &tx);
+        assert_eq!(app.prompt_draft, "rai");
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(!app.editing);
+        assert_eq!(app.prompt, "rai");
+    }
+
+    #[test]
+    fn prompt_editing_esc_reverts() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.prompt = "keep".to_string();
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        app.on_key(key(KeyCode::Char('x')), &tx);
+        app.on_key(key(KeyCode::Esc), &tx);
+        assert_eq!(app.prompt, "keep");
+        assert!(!app.editing);
+    }
+
+    #[test]
+    fn prompt_length_is_capped() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        for _ in 0..(MAX_PROMPT + 50) {
+            app.on_key(key(KeyCode::Char('a')), &tx);
+        }
+        assert_eq!(app.prompt_draft.chars().count(), MAX_PROMPT);
+    }
+
+    #[test]
+    fn eq_heights_stay_in_range_for_all_states() {
+        let mut app = test_app();
+        for state in ["idle", "planning", "generating", "ready", "playing", "paused", "error"] {
+            app.status.state = state.to_string();
+            for i in [0, 7, 42, EQ_BARS - 1] {
+                let h = app.eq_height(i);
+                assert!(h <= 7, "state {state} bar {i} height {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_position_interpolates_while_playing() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.status.position_seconds = 10.0;
+        app.status.duration_seconds = 60.0;
+        app.status_at = std::time::Instant::now();
+        let pos = app.display_position();
+        assert!((10.0..=60.0).contains(&pos));
+
+        app.status.position_seconds = 59.0;
+        app.status.duration_seconds = 60.0;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(app.display_position() <= 60.0);
+    }
+
+    #[test]
+    fn theme_cycles_and_recolors() {
+        let mut app = test_app();
+        assert_eq!(app.theme_name(), "city_pop");
+        app.cycle_theme();
+        assert_eq!(app.theme_name(), "paper");
+        assert_eq!(app.palette.accent, ratatui::style::Color::Rgb(0xc2, 0x70, 0x3d));
+        app.cycle_theme();
+        assert_eq!(app.theme_name(), "city_pop");
+    }
+
+    #[test]
+    fn rerun_request_syncs_selection() {
+        let mut app = test_app();
+        let request = json!({
+            "focus": "coding", "preset": "neo_soul", "duration_minutes": 45,
+            "energy": "low", "style_tags": ["jazz"], "prompt": "custom",
+            "vocal_mode": "vocals", "vibe": "midnight_flow"
+        });
+        app.apply_rerun_request(&request);
+        assert_eq!(app.options.focus[app.sel.focus].value, "coding");
+        assert_eq!(app.options.preset[app.sel.preset].value, "neo_soul");
+        assert_eq!(app.options.durations[app.sel.duration], 45);
+        assert_eq!(app.options.energy[app.sel.energy].value, "low");
+        assert_eq!(app.options.style[app.sel.style].value, "jazz");
+        assert_eq!(app.prompt, "custom");
+        assert_eq!(app.vocal_mode, VocalMode::Vocals);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "midnight_flow");
+    }
+
+    #[test]
+    fn playback_transition_detected_once() {
+        let mut app = test_app();
+        app.status.state = "generating".to_string();
+        assert!(!app.took_playback_transition());
+        app.status.state = "playing".to_string();
+        assert!(app.took_playback_transition());
+        assert!(!app.took_playback_transition());
+    }
+
+    #[test]
+    fn key_5_cycles_vibe() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+        app.on_key(key(KeyCode::Char('5')), &tx);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "rainy_melancholy");
+        app.on_key(key(KeyCode::Char('5')), &tx);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "midnight_flow");
+        app.on_key(key(KeyCode::Char('5')), &tx);
+        assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+}

@@ -41,6 +41,7 @@ class NullPlayer:
         self.audio: np.ndarray | None = None
         self.sample_rate: int | None = None
         self.volume = 1.0
+        self.loop = False
         self._frame = 0
         self.state = "stopped"
 
@@ -64,6 +65,9 @@ class NullPlayer:
 
     def set_volume(self, volume: float) -> None:
         self.volume = max(0.0, min(1.0, float(volume)))
+
+    def set_loop(self, enabled: bool) -> None:
+        self.loop = bool(enabled)
 
     def seek(self, seconds: float) -> bool:
         if self.audio is None or self.sample_rate is None:
@@ -98,6 +102,7 @@ class SoundDevicePlayer:
         self._sample_rate: int | None = None
         self._frame = 0
         self._volume = 1.0
+        self._loop = False
         self._stream = None
         self.state = "stopped"
 
@@ -132,6 +137,9 @@ class SoundDevicePlayer:
 
     def set_volume(self, volume: float) -> None:
         self._volume = max(0.0, min(1.0, float(volume)))
+
+    def set_loop(self, enabled: bool) -> None:
+        self._loop = bool(enabled)
 
     def seek(self, seconds: float) -> bool:
         if self._audio is None or self._sample_rate is None:
@@ -201,19 +209,30 @@ class SoundDevicePlayer:
 
     def _write_audio(self, outdata, frames: int, time, status) -> None:
         del time, status
-        if self._audio is None:
+        if self._audio is None or len(self._audio) == 0:
             outdata[:] = 0
             raise self._sounddevice().CallbackStop()
-        start = self._frame
-        stop = min(start + frames, len(self._audio))
-        chunk = self._audio[start:stop]
-        outdata[: len(chunk)] = chunk * np.float32(self._volume)
-        if len(chunk) < frames:
-            outdata[len(chunk) :] = 0
-        self._frame = stop
-        if stop >= len(self._audio):
-            self.state = "stopped"
-            raise self._sounddevice().CallbackStop()
+        total = len(self._audio)
+        volume = np.float32(self._volume)
+        if not self._loop:
+            start = self._frame
+            stop = min(start + frames, total)
+            chunk = self._audio[start:stop]
+            outdata[: len(chunk)] = chunk * volume
+            if len(chunk) < frames:
+                outdata[len(chunk) :] = 0
+            self._frame = stop
+            if stop >= total:
+                self.state = "stopped"
+                raise self._sounddevice().CallbackStop()
+            return
+        written = 0
+        while written < frames:
+            start = self._frame % total
+            take = min(frames - written, total - start)
+            outdata[written : written + take] = self._audio[start : start + take] * volume
+            written += take
+            self._frame = (start + take) % total
 
     def _close_stream(self) -> None:
         if self._stream is None:

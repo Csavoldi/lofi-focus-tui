@@ -6,12 +6,14 @@ import pytest
 from textual.widgets import Input
 
 from lofi_focus_tui.config import AppConfig
-from lofi_focus_tui.domain import BackendState, BackendStatus, ExportResponse
+from lofi_focus_tui.domain import BackendState, BackendStatus, EnergyLevel, ExportResponse
 from lofi_focus_tui.options import (
     ENERGY_OPTIONS,
     FOCUS_OPTIONS,
     PRESET_OPTIONS,
     STYLE_OPTIONS,
+    TEXTURE_OPTIONS,
+    VIBE_OPTIONS,
 )
 from lofi_focus_tui.tui import app as app_module
 from lofi_focus_tui.tui import widgets as widgets_module
@@ -19,10 +21,18 @@ from lofi_focus_tui.tui.app import LofiFocusApp
 from lofi_focus_tui.tui.themes import THEMES
 from lofi_focus_tui.tui.widgets import (
     DURATIONS,
+    cycle_optional_choice,
+    cycle_value,
+    next_longer_duration,
     prompt_summary,
+    render_controls,
+    render_play_history_menu,
+    render_rerun_duration_menu,
+    render_rerun_menu,
     render_session,
     render_status,
 )
+from lofi_focus_tui.ui_state import UiState, UiStateStore
 
 
 def status_text(app: LofiFocusApp) -> str:
@@ -57,8 +67,53 @@ def test_render_session_includes_prompt_summary_and_vocal_mode():
         "  warm piano  ", "instrumental",
     )
 
+    assert "vibe: auto" in rendered
+    assert "feel: " in rendered
+    assert "BPM" in str(rendered)
     assert "prompt: warm piano" in rendered
     assert "mode: instrumental" in rendered
+
+
+def test_render_session_displays_explicit_vibe_and_harmony_preview():
+    rendered = str(
+        render_session(
+            "deep_work",
+            "classic_lofi",
+            30,
+            EnergyLevel.STEADY,
+            "lofi, neo_soul",
+            "",
+            "instrumental",
+            vibe="rainy_melancholy",
+        )
+    )
+
+    assert f"vibe: rainy_melancholy — {VIBE_OPTIONS['rainy_melancholy'].description}" in rendered
+    assert "feel: " in rendered
+    assert "Minor" in rendered
+    assert "BPM" in rendered
+
+
+def test_render_session_falls_back_gracefully_for_unknown_vibe():
+    rendered = str(
+        render_session(
+            "deep_work",
+            "classic_lofi",
+            30,
+            EnergyLevel.STEADY,
+            "lofi, neo_soul",
+            vibe="legacy_unknown",
+        )
+    )
+
+    assert "vibe: legacy_unknown — custom vibe" in rendered
+    assert "feel:" not in rendered
+
+
+def test_render_controls_lists_key_5_for_vibe():
+    rendered = str(render_controls(BackendStatus(state="idle", message="ready")))
+
+    assert "5 vibe" in rendered
 
 
 def test_render_status_shows_error_reason_only_in_error_state():
@@ -125,13 +180,14 @@ async def test_tui_focused_command_keys_edit_prompt_without_actions():
 
     async with app.run_test() as pilot:
         await pilot.press("i")
-        await pilot.press(*"sv1p234")
+        await pilot.press(*"sv1p2345")
 
-        assert pilot.app.query_one("#prompt", Input).value == "sv1p234"
+        assert pilot.app.query_one("#prompt", Input).value == "sv1p2345"
         assert backend_client.requests == []
         assert pilot.app.vocal_mode == "instrumental"
         assert pilot.app.focus == "deep_work"
         assert pilot.app.preset == "classic_lofi"
+        assert pilot.app.vibe == "auto"
 
 
 @pytest.mark.asyncio
@@ -141,7 +197,7 @@ async def test_tui_unfocused_command_keys_dispatch_actions():
 
     async with app.run_test() as pilot:
         await pilot.press("s")
-        await pilot.press("v", "1", "p", "2", "3", "4")
+        await pilot.press("v", "1", "p", "2", "3", "4", "5")
 
     assert backend_client.started is True
     assert pilot.app.vocal_mode == "vocals"
@@ -150,6 +206,7 @@ async def test_tui_unfocused_command_keys_dispatch_actions():
     assert pilot.app.duration_minutes == 45
     assert pilot.app.energy == "high"
     assert pilot.app.style_tags == "ambient, tape"
+    assert pilot.app.vibe == "warm_nostalgia"
 
 
 @pytest.mark.asyncio
@@ -235,6 +292,12 @@ class FakeSessionManager:
         self.export_started = None
         self.export_release = None
         self.export_thread_ids = []
+
+        self.records = []
+        self.rerun_builds = []
+        self.played_history = []
+        self.loop = False
+        self.favorite_toggles = 0
         self.status_calls = 0
         self.shutdown_called = False
         self.requests = []
@@ -286,6 +349,42 @@ class FakeSessionManager:
     def restart_playback(self) -> BackendStatus:
         self.restarted = True
         return BackendStatus(state="playing", message="playing", backend="mock", device="cpu")
+
+    def toggle_loop(self) -> BackendStatus:
+        self.loop = not self.loop
+        return BackendStatus(
+            state="playing", message="playing", backend="mock", device="cpu", loop=self.loop
+        )
+
+    def toggle_favorite(self, session_id: str | None = None):
+        self.favorite_toggles += 1
+        fav = bool(self.favorite_toggles % 2)
+        recent = ["abc12345 classic_lofi *" if fav else "abc12345 classic_lofi"]
+        return fav, BackendStatus(
+            state="playing",
+            message="playing",
+            backend="mock",
+            device="cpu",
+            recent_sessions=recent,
+        )
+
+    def play_history(self, session_id: str) -> BackendStatus:
+        self.played_history.append(session_id)
+        return BackendStatus(
+            state="playing",
+            message="playing saved · classic_lofi",
+            active_session_id=session_id,
+            backend="mock",
+            device="cpu",
+            duration_seconds=300.0,
+        )
+
+    def recent_records(self, limit: int = 9):
+        return self.records[:limit]
+
+    def build_rerun_request(self, session_id: str, duration_minutes: int):
+        self.rerun_builds.append((session_id, duration_minutes))
+        return rerun_request_from_record(self, session_id, duration_minutes)
 
     def export_current(self, directory: str) -> ExportResponse:
         self.exported_directories.append(directory)
@@ -346,6 +445,9 @@ async def test_tui_renders_session_labels_with_descriptions():
     assert f"preset: classic_lofi — {PRESET_OPTIONS['classic_lofi'].description}" in str(text)
     assert f"energy: steady — {ENERGY_OPTIONS['steady'].description}" in str(text)
     assert f"style: lofi, neo_soul — {STYLE_OPTIONS['lofi, neo_soul'].description}" in str(text)
+    assert f"vibe: auto — {VIBE_OPTIONS['auto'].description}" in str(text)
+    assert "feel: " in str(text)
+    assert "5 vibe" in str(text)
 
 
 def test_tui_duration_options_include_short_real_generation_smoke_test():
@@ -376,6 +478,7 @@ async def test_tui_start_action_uses_selected_session_values():
         await pilot.press("2")
         await pilot.press("3")
         await pilot.press("4")
+        await pilot.press("5")
         await pilot.app.action_start_session()
 
     request = backend_client.requests[0]
@@ -384,6 +487,27 @@ async def test_tui_start_action_uses_selected_session_values():
     assert request.duration_minutes == 45
     assert request.energy == "high"
     assert request.style_tags == ["ambient", "tape"]
+    assert request.vibe == "warm_nostalgia"
+
+
+@pytest.mark.asyncio
+async def test_tui_vibe_key_cycles_catalog_and_updates_harmony_preview():
+    app = LofiFocusApp(session_manager=FakeSessionManager(), config=AppConfig())
+
+    async with app.run_test() as pilot:
+        assert pilot.app.vibe == "auto"
+        await pilot.press("5")
+        assert pilot.app.vibe == "warm_nostalgia"
+        await pilot.press("5")
+        assert pilot.app.vibe == "rainy_melancholy"
+        session_text = str(pilot.app.query_one("#session").render())
+        assert "vibe: rainy_melancholy" in session_text
+        assert "feel: " in session_text
+        assert "Minor" in session_text
+
+        for _ in range(len(VIBE_OPTIONS) - 2):
+            await pilot.press("5")
+        assert pilot.app.vibe == "auto"
 
 
 @pytest.mark.asyncio
@@ -432,17 +556,20 @@ def test_tui_registers_main_and_help_bindings():
     keys = {binding[0] for binding in LofiFocusApp.BINDINGS}
 
     assert keys == {
-       "i", "v", "escape", "1", "p", "2", "3", "4", "t", "s", "space", "x", "r", "q", "h",
-        "left_square_bracket", "right_square_bracket", "comma", "full_stop", "0", "e",
+        "i", "v", "escape", "1", "p", "2", "3", "4", "5", "6", "7", "8", "9",
+        "t", "s", "space", "x", "r", "q", "h",
+        "left_square_bracket", "right_square_bracket", "comma", "full_stop", "0", "e", "y",
+        "l", "f", "o",
     }
 
 
-def test_tui_uses_shared_option_catalogs_without_duplicate_lists():
     for module in (app_module, widgets_module):
         assert module.FOCUS_OPTIONS is FOCUS_OPTIONS
         assert module.PRESET_OPTIONS is PRESET_OPTIONS
         assert module.ENERGY_OPTIONS is ENERGY_OPTIONS
         assert module.STYLE_OPTIONS is STYLE_OPTIONS
+        assert module.VIBE_OPTIONS is VIBE_OPTIONS
+        assert module.TEXTURE_OPTIONS is TEXTURE_OPTIONS
 
     for name in ("PRESETS", "ENERGIES", "STYLE_TAG_SETS"):
         assert not hasattr(widgets_module, name)
@@ -647,9 +774,63 @@ async def test_tui_option_guide_renders_every_shared_catalog_description():
         text = str(guide.query_one("#option-guide").render())
 
     assert guide is not pilot.app.default_screen
-    for catalog in (FOCUS_OPTIONS, PRESET_OPTIONS, ENERGY_OPTIONS, STYLE_OPTIONS, THEMES):
+    for catalog in (
+        FOCUS_OPTIONS,
+        PRESET_OPTIONS,
+        ENERGY_OPTIONS,
+        STYLE_OPTIONS,
+        VIBE_OPTIONS,
+        THEMES,
+    ):
         for option in catalog.values():
             assert option.description in text
+
+
+@pytest.mark.asyncio
+async def test_tui_option_guide_renders_texture_catalog():
+    app = LofiFocusApp(session_manager=FakeSessionManager(), config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("h")
+        text = str(pilot.app.screen.query_one("#option-guide").render())
+
+    for option in TEXTURE_OPTIONS.values():
+        assert option.description in text
+
+
+@pytest.mark.asyncio
+async def test_tui_cycles_instrument_pins_and_texture():
+    app = LofiFocusApp(session_manager=FakeSessionManager(), config=AppConfig())
+
+    async with app.run_test() as pilot:
+        assert pilot.app.keys_choice is None
+        assert pilot.app.drums_choice is None
+        assert pilot.app.bass_choice is None
+        assert pilot.app.texture is None
+
+        await pilot.press("6")
+        assert pilot.app.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[0].motif
+        await pilot.press("6")
+        assert pilot.app.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[1].motif
+        for _ in range(len(PRESET_OPTIONS["classic_lofi"].variants) - 1):
+            await pilot.press("6")
+        assert pilot.app.keys_choice is None
+
+        await pilot.press("7")
+        assert pilot.app.drums_choice == PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel
+        await pilot.press("8")
+        assert pilot.app.bass_choice == PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior
+
+        await pilot.press("9")
+        assert pilot.app.texture == "clean"
+        await pilot.press("9")
+        assert pilot.app.texture == "vinyl_crackle"
+
+        session_text = str(pilot.app.query_one("#session").render())
+        assert "texture: vinyl_crackle" in session_text
+        assert "keys: " in session_text
+        assert "drums: " in session_text
+        assert "bass: " in session_text
 
 
 @pytest.mark.asyncio
@@ -682,10 +863,11 @@ async def test_tui_option_guide_blocks_main_controls_and_backend_calls():
             pilot.app.duration_minutes,
             pilot.app.energy,
             pilot.app.style_tags,
+            pilot.app.vibe,
             pilot.app.active_theme,
         )
         status_calls = backend_client.status_calls
-        await pilot.press("1", "p", "2", "3", "4", "t", "s", "space", "x", "r")
+        await pilot.press("1", "p", "2", "3", "4", "5", "t", "s", "space", "x", "r")
 
     assert (
         pilot.app.focus,
@@ -693,6 +875,7 @@ async def test_tui_option_guide_blocks_main_controls_and_backend_calls():
         pilot.app.duration_minutes,
         pilot.app.energy,
         pilot.app.style_tags,
+        pilot.app.vibe,
         pilot.app.active_theme,
     ) == selections
     assert backend_client.status_calls == status_calls
@@ -770,3 +953,405 @@ def test_tui_falls_back_to_default_theme_for_unknown_config_theme():
     )
 
     assert app.active_theme.name == "city_pop"
+
+
+def make_tui_record(session_id="oldone-123"):
+    from lofi_focus_tui.history import SessionRecord
+
+    return SessionRecord(
+        session_id=session_id,
+        preset="classic_lofi",
+        focus="reading",
+        created_at="2026-10-24T20:00:00+00:00",
+        duration_seconds=300,
+        audio_path="/tmp/audio.wav",
+        metadata_path="/tmp/metadata.json",
+        seed=7,
+        tags=["lofi", "neo_soul"],
+    )
+
+
+def rerun_request_from_record(session_manager, session_id, duration_minutes):
+    from lofi_focus_tui.domain import SessionRequest
+
+    record = next(r for r in session_manager.records if r.session_id == session_id)
+    return SessionRequest(
+        focus=record.focus,
+        preset=record.preset,
+        duration_minutes=duration_minutes,
+        energy=EnergyLevel.HIGH,
+        style_tags=["lofi", "neo_soul"],
+        prompt="rainy window light",
+        vibe="rainy_melancholy",
+        texture="vinyl_crackle",
+        keys_choice=PRESET_OPTIONS["classic_lofi"].variants[0].motif,
+        drums_choice=PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel,
+        bass_choice=PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tui_rerun_flow_restarts_session_with_longer_duration():
+    session_manager = FakeSessionManager()
+    session_manager.records = [make_tui_record()]
+    app = LofiFocusApp(session_manager=session_manager, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("y")
+        await pilot.pause()
+        assert pilot.app.screen.query_one("#rerun-menu")
+
+        await pilot.press("1")
+        await pilot.pause()
+        assert pilot.app.screen.query_one("#rerun-duration")
+
+        await pilot.press("enter")
+        await pilot.pause()
+
+        request = session_manager.requests[-1]
+        assert session_manager.rerun_builds == [("oldone-123", 25)]
+        assert request.duration_minutes == 25
+        assert request.focus == "reading"
+        assert request.energy == EnergyLevel.HIGH
+        assert request.prompt == "rainy window light"
+        assert request.vibe == "rainy_melancholy"
+        assert pilot.app.vibe == "rainy_melancholy"
+        session_text = str(pilot.app.query_one("#session").render())
+        assert "duration: 25 minutes" in session_text
+        assert "focus: reading" in session_text
+        assert "vibe: rainy_melancholy" in session_text
+        assert len(pilot.app.screen.query("#rerun-duration")) == 0
+        assert request.texture == "vinyl_crackle"
+        assert request.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[0].motif
+        assert request.drums_choice == PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel
+        assert request.bass_choice == PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior
+        assert pilot.app.texture == "vinyl_crackle"
+        assert pilot.app.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[0].motif
+        assert pilot.app.drums_choice == PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel
+        assert pilot.app.bass_choice == PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior
+        session_text = str(pilot.app.query_one("#session").render())
+        assert "texture: vinyl_crackle" in session_text
+
+
+@pytest.mark.asyncio
+async def test_tui_rerun_flow_number_key_picks_explicit_duration():
+    session_manager = FakeSessionManager()
+    session_manager.records = [make_tui_record()]
+    app = LofiFocusApp(session_manager=session_manager, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("y", "1", "4")
+        await pilot.pause()
+
+    assert session_manager.requests[-1].duration_minutes == 45
+
+
+@pytest.mark.asyncio
+async def test_tui_rerun_flow_esc_cancels_without_starting():
+    session_manager = FakeSessionManager()
+    session_manager.records = [make_tui_record()]
+    app = LofiFocusApp(session_manager=session_manager, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("y", "1", "escape")
+        await pilot.pause()
+        assert session_manager.requests == []
+        await pilot.press("y", "escape")
+        await pilot.pause()
+
+    assert session_manager.requests == []
+
+
+@pytest.mark.asyncio
+async def test_tui_rerun_flow_without_history_does_not_open_screen():
+    session_manager = FakeSessionManager()
+    app = LofiFocusApp(session_manager=session_manager, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("y")
+        await pilot.pause()
+
+        assert len(pilot.app.screen.query("#rerun-menu")) == 0
+    assert session_manager.requests == []
+
+
+def test_next_longer_duration_walks_the_duration_ladder():
+    assert next_longer_duration(5) == 25
+    assert next_longer_duration(25) == 30
+    assert next_longer_duration(30) == 45
+    assert next_longer_duration(90) == 90
+
+
+def test_render_rerun_menu_lists_records_with_durations():
+    record = make_tui_record(session_id="abcd5678-ef")
+    rendered = str(render_rerun_menu([record]))
+    assert "1" in rendered
+    assert "classic_lofi" in rendered
+    assert "reading" in rendered
+    assert "5m" in rendered
+    assert "esc cancels" in rendered
+
+
+def test_render_rerun_duration_menu_marks_original_and_recommended():
+    record = make_tui_record()
+    rendered = str(render_rerun_duration_menu(record))
+    assert "original" in rendered
+    assert "longer rerun" in rendered
+    assert "enter picks 25" in rendered
+
+
+def test_render_session_falls_back_for_unknown_style_combination():
+    rendered = render_session(
+        "deep_work", "classic_lofi", 25, "steady", "exotic, tags", "", "instrumental"
+    )
+    assert "custom style tags from history" in str(rendered)
+
+
+def test_cycle_value_falls_back_for_unknown_value():
+    assert cycle_value(["a", "b", "c"], "unknown") == "a"
+
+
+def test_render_status_formats_mmss_position_bar_and_loop_indicator():
+    status = BackendStatus(
+        state=BackendState.PLAYING,
+        message="playing",
+        position_seconds=96.4,
+        duration_seconds=300.0,
+        loop=True,
+    )
+    rendered = str(render_status(status))
+    assert "position: 1:36 / 5:00" in rendered
+    assert "loop: on" in rendered
+
+
+def test_render_status_and_export_error_render_brackets_literally():
+    status = BackendStatus(
+        state=BackendState.ERROR,
+        message="[bold]boom [/notatag]",
+        error="[/bad]",
+    )
+    rendered = str(render_status(status))
+    assert "[bold]boom [/notatag]" in rendered
+    assert "[/bad]" in rendered
+
+
+@pytest.mark.asyncio
+async def test_tui_export_error_with_brackets_does_not_crash():
+    backend_client = FakeSessionManager()
+    backend_client.export_error = "bad path [/notatag]"
+    app = LofiFocusApp(session_manager=backend_client, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("e")
+        await pilot.press("enter")
+        error_text = str(pilot.app.screen.query_one("#export-error").render())
+
+    assert "bad path [/notatag]" in error_text
+
+
+@pytest.mark.asyncio
+async def test_tui_loop_and_favorite_keys_update_status():
+    backend_client = FakeSessionManager()
+    app = LofiFocusApp(session_manager=backend_client, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("l")
+        assert backend_client.loop is True
+        assert "loop: on" in status_text(pilot.app)
+
+        await pilot.press("f")
+        assert backend_client.favorite_toggles == 1
+        assert "abc12345 classic_lofi *" in status_text(pilot.app)
+
+
+@pytest.mark.asyncio
+async def test_tui_play_history_modal_loads_selected_session():
+    session_manager = FakeSessionManager()
+    session_manager.records = [make_tui_record(session_id="saved-999")]
+    app = LofiFocusApp(session_manager=session_manager, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        await pilot.press("o")
+        await pilot.pause()
+        assert pilot.app.screen.query_one("#play-history-menu")
+
+        await pilot.press("1")
+        await pilot.pause()
+        await pilot.app.workers.wait_for_complete()
+        text = status_text(pilot.app)
+
+    assert session_manager.played_history == ["saved-999"]
+    assert "playing saved" in text
+
+
+@pytest.mark.asyncio
+async def test_tui_space_replays_when_ready():
+    backend_client = FakeSessionManager()
+    app = LofiFocusApp(session_manager=backend_client, config=AppConfig())
+
+    async with app.run_test() as pilot:
+        pilot.app.status = BackendStatus(
+            state=BackendState.READY, message="finished", backend="mock", device="cpu"
+        )
+        await pilot.press("space")
+
+    assert backend_client.restarted is True
+
+
+def test_render_play_history_menu_lists_saved_records():
+    record = make_tui_record(session_id="abcd5678-ef")
+    rendered = str(render_play_history_menu([record]))
+    assert "play a saved session" in rendered
+    assert "classic_lofi" in rendered
+    assert "number plays saved audio" in rendered
+
+
+def test_cycle_optional_choice_walks_pool_and_returns_to_auto():
+    pool = ["a", "b", "c"]
+    assert cycle_optional_choice(pool, None) == "a"
+    assert cycle_optional_choice(pool, "a") == "b"
+    assert cycle_optional_choice(pool, "b") == "c"
+    assert cycle_optional_choice(pool, "c") is None
+    assert cycle_optional_choice([], None) is None
+    assert cycle_optional_choice(pool, "not-in-pool") == "a"
+
+
+def test_render_session_shows_auto_for_unset_texture_and_pins():
+    rendered = str(render_session("deep_work", "classic_lofi", 30, "steady", "lofi, neo_soul"))
+    assert "texture: auto" in rendered
+    assert "keys: auto" in rendered
+    assert "drums: auto" in rendered
+    assert "bass: auto" in rendered
+
+
+def test_render_session_shows_explicit_texture_and_pins():
+    rendered = str(
+        render_session(
+            "deep_work",
+            "classic_lofi",
+            30,
+            "steady",
+            "lofi, neo_soul",
+            "",
+            "instrumental",
+            None,
+            "auto",
+            "vinyl_crackle",
+            "soft Rhodes",
+            "brushed kit",
+            "sub bass",
+        )
+    )
+    assert "texture: vinyl_crackle" in rendered
+    assert "keys: soft Rhodes" in rendered
+    assert "drums: brushed kit" in rendered
+    assert "bass: sub bass" in rendered
+
+
+@pytest.mark.asyncio
+async def test_tui_preset_change_resets_invalid_pins(tmp_path):
+    store = UiStateStore(tmp_path / "ui_state.json")
+    store.save(
+        UiState(
+            preset="classic_lofi",
+            keys_choice=PRESET_OPTIONS["classic_lofi"].variants[0].motif,
+            drums_choice=PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel,
+            bass_choice=PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior,
+        )
+    )
+    app = LofiFocusApp(
+        session_manager=FakeSessionManager(), config=AppConfig(), ui_state_store=store
+    )
+
+    async with app.run_test() as pilot:
+        assert pilot.app.preset == "classic_lofi"
+        assert (
+            pilot.app.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[0].motif
+        )
+        await pilot.press("p")
+        assert pilot.app.preset == "neo_soul"
+        assert pilot.app.keys_choice is None
+        assert pilot.app.drums_choice is None
+        assert pilot.app.bass_choice is None
+
+
+@pytest.mark.asyncio
+async def test_tui_ui_state_store_round_trips_options(tmp_path):
+    store = UiStateStore(tmp_path / "ui_state.json")
+    app = LofiFocusApp(
+        session_manager=FakeSessionManager(), config=AppConfig(), ui_state_store=store
+    )
+
+    async with app.run_test() as pilot:
+        await pilot.press("1")  # focus
+        await pilot.press("p")  # preset
+        await pilot.press("2")  # duration
+        await pilot.press("3")  # energy
+        await pilot.press("4")  # style
+        await pilot.press("5")  # vibe
+        await pilot.press("9")  # texture
+        await pilot.press("6")  # keys
+        await pilot.press("7")  # drums
+        await pilot.press("8")  # bass
+
+    saved = store.load()
+    assert saved.focus == "reading"
+    assert saved.preset == "neo_soul"
+    assert saved.duration_minutes == 45
+    assert saved.energy == "high"
+    assert saved.style_tags == "ambient, tape"
+    assert saved.vibe == "warm_nostalgia"
+    assert saved.texture == "clean"
+    assert saved.keys_choice == PRESET_OPTIONS["neo_soul"].variants[0].motif
+    assert saved.drums_choice == PRESET_OPTIONS["neo_soul"].variants[0].drum_feel
+    assert saved.bass_choice == PRESET_OPTIONS["neo_soul"].variants[0].bass_behavior
+
+
+@pytest.mark.asyncio
+async def test_tui_ui_state_store_load_validates_fields(tmp_path):
+    store = UiStateStore(tmp_path / "ui_state.json")
+    store.save(
+        UiState(
+            focus="not_a_focus",
+            preset="not_a_preset",
+            vibe="not_a_vibe",
+            duration_minutes=7,
+            energy="not_an_energy",
+            style_tags="not a style",
+            texture="not_a_texture",
+            keys_choice="not_a_pin",
+            drums_choice="not_a_pin",
+            bass_choice="not_a_pin",
+        )
+    )
+    app = LofiFocusApp(
+        session_manager=FakeSessionManager(), config=AppConfig(), ui_state_store=store
+    )
+
+    assert app.focus == "deep_work"
+    assert app.preset == "classic_lofi"
+    assert app.vibe == "auto"
+    assert app.duration_minutes == 30
+    assert app.energy == EnergyLevel.STEADY
+    assert app.style_tags == "lofi, neo_soul"
+    assert app.texture is None
+    assert app.keys_choice is None
+    assert app.drums_choice is None
+    assert app.bass_choice is None
+
+
+@pytest.mark.asyncio
+async def test_tui_without_ui_state_store_stays_on_defaults():
+    app = LofiFocusApp(session_manager=FakeSessionManager(), config=AppConfig())
+
+    assert app.ui_state_store is None
+    assert app.focus == "deep_work"
+    assert app.preset == "classic_lofi"
+    assert app.vibe == "auto"
+    assert app.duration_minutes == 30
+    assert app.energy == EnergyLevel.STEADY
+    assert app.style_tags == "lofi, neo_soul"
+    assert app.texture is None
+    assert app.keys_choice is None
+    assert app.drums_choice is None
+    assert app.bass_choice is None

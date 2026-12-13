@@ -20,6 +20,8 @@ from lofi_focus_tui.generation.prompt_engine import (
 )
 from lofi_focus_tui.generation.settings import GenerationSettings
 
+MAX_AUDIO_BYTES = 200 * 1024 * 1024
+
 SUCCEEDED_STATUSES = {"1", "succeeded", "success", "completed", "done"}
 FAILED_STATUSES = {"2", "failed", "error", "cancelled", "canceled"}
 STATUS_ALIASES = {
@@ -136,7 +138,7 @@ class AceStepHttpAdapter:
         except httpx.TransportError as exc:
             raise RuntimeError(
                 f"lost connection to the ACE-Step service at {self.base_url} "
-                "(it may be restarting): {exc}"
+                f"(it may be restarting): {exc}"
             ) from exc
 
     def _get(self, path: str, params: dict) -> httpx.Response:
@@ -147,7 +149,7 @@ class AceStepHttpAdapter:
         except httpx.TransportError as exc:
             raise RuntimeError(
                 f"lost connection to the ACE-Step service at {self.base_url} "
-                "(it may be restarting): {exc}"
+                f"(it may be restarting): {exc}"
             ) from exc
 
     def close(self) -> None:
@@ -174,9 +176,9 @@ class AceStepHttpAdapter:
         settings = settings or GenerationSettings(seed=blueprint.seed)
         seed = settings.seed if settings.seed >= 0 else blueprint.seed
         local_prompt = compose_local_prompt(blueprint)
-        lyrics = compose_instrumental_lyrics(blueprint)
+        lyrics = compose_instrumental_lyrics(blueprint, duration_seconds=int(duration_seconds))
         prompt = local_prompt
-        thinking = blueprint.vocal_mode == "vocals"
+        thinking = settings.enable_thinking
         key_scale = key_scale_for_metadata(blueprint.key_center)
         try:
             response = self.client.post(
@@ -230,13 +232,15 @@ class AceStepHttpAdapter:
             "thinking": thinking,
             "inference_steps": settings.inference_steps,
             "guidance_scale": settings.guidance_scale,
-            "audio_format": settings.output_format,
+            "audio_format": settings.audio_request_format,
             "batch_size": settings.batch_size,
             "use_random_seed": seed < 0,
             "bpm": int(blueprint.tempo_bpm),
             "key_scale": key_scale,
             "time_signature": blueprint.meter.split("/", 1)[0],
         }
+        if settings.model:
+            payload["model"] = settings.model
         if seed >= 0:
             payload["seed"] = seed
         response = self._post("/release_task", json=payload)
@@ -249,9 +253,48 @@ class AceStepHttpAdapter:
         return TaskResult.from_payload(response.json())
 
     def download_audio(self, path: str) -> tuple[np.ndarray, int]:
-        response = self._get("/v1/audio", params={"path": path})
-        response.raise_for_status()
-        return read_wav_bytes(response.content)
+        target, params = self._resolve_audio_target(path)
+        try:
+            with self.client.stream(
+                "GET",
+                target,
+                params=params,
+                headers=self._headers(),
+                timeout=self._request_timeout(),
+            ) as response:
+                response.raise_for_status()
+                buffer = bytearray()
+                for chunk in response.iter_bytes():
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_AUDIO_BYTES:
+                        raise RuntimeError(
+                            f"ACE-Step HTTP audio response exceeded the {MAX_AUDIO_BYTES} byte cap"
+                        )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise RuntimeError(f"cannot reach ACE-Step service at {self.base_url}: {exc}") from exc
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"lost connection to the ACE-Step service at {self.base_url} "
+                f"(it may be restarting): {exc}"
+            ) from exc
+        return read_wav_bytes(bytes(buffer))
+
+    def _resolve_audio_target(self, path_or_url: str) -> tuple[str, dict[str, str]]:
+        parsed = urllib.parse.urlparse(path_or_url)
+        base = urllib.parse.urlparse(self.base_url)
+        if parsed.scheme or path_or_url.startswith("//"):
+            if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc):
+                raise RuntimeError(
+                    "ACE-Step HTTP returned an off-host audio URL "
+                    f"{parsed.scheme or 'scheme-relative'}://{parsed.netloc or path_or_url}"
+                    " — refusing to fetch a URL outside the configured service"
+                )
+            if parsed.path == "/v1/audio":
+                query = urllib.parse.parse_qs(parsed.query)
+                if inner := query.get("path", [None])[0]:
+                    return "/v1/audio", {"path": inner}
+            return parsed.path or "/", dict(urllib.parse.parse_qsl(parsed.query))
+        return "/v1/audio", {"path": path_or_url}
 
     def generate(
         self,

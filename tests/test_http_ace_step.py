@@ -11,7 +11,11 @@ from lofi_focus_tui.composition import create_blueprint
 from lofi_focus_tui.domain import EnergyLevel, SessionRequest
 from lofi_focus_tui.generation.base import GenerationCancelledError
 from lofi_focus_tui.generation.http_ace_step import AceStepHttpAdapter, TaskResult
-from lofi_focus_tui.generation.prompt_engine import MAX_PROMPT_LENGTH, compose_local_prompt
+from lofi_focus_tui.generation.prompt_engine import (
+    MAX_PROMPT_LENGTH,
+    compose_local_prompt,
+    key_scale_for_metadata,
+)
 from lofi_focus_tui.generation.runpod import RunPodAceStepAdapter
 from lofi_focus_tui.generation.settings import GenerationSettings
 from lofi_focus_tui.presets import expand_preset
@@ -143,6 +147,7 @@ def test_task_result_parses_ace_step_15_running_status():
 def test_http_adapter_generates_audio_from_remote_task():
     requests = []
     blueprint = make_blueprint().model_copy(update={"prompt": "late-night rainy room"})
+    expected_key = key_scale_for_metadata(blueprint.key_center)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
@@ -159,7 +164,7 @@ def test_http_adapter_generates_audio_from_remote_task():
                 "lyrics": "[Instrumental]",
                 "temperature": 0.85,
                 "param_obj": (
-                    f'{{"bpm":{blueprint.tempo_bpm},"duration":10,"key":"A Minor",'
+                    f'{{"bpm":{blueprint.tempo_bpm},"duration":10,"key":"{expected_key}",'
                     '"language":"unknown","time_signature":"4"}'
                 ),
             }
@@ -186,16 +191,18 @@ def test_http_adapter_generates_audio_from_remote_task():
             }
             assert payload["audio_duration"] == 10
             assert payload["inference_steps"] == 12
-            assert payload["audio_format"] == "wav"
+            assert payload["audio_format"] == "wav32"
             assert payload["batch_size"] == 1
             assert payload["use_random_seed"] is False
             assert payload["seed"] == 456
             assert payload["bpm"] == blueprint.tempo_bpm
-            assert payload["key_scale"] == "A Minor"
+            # Key is now solved deterministically by vibe_engine (not hardcoded "A Minor").
+            assert payload["key_scale"] == expected_key
             assert payload["time_signature"] == "4"
             assert payload["prompt"] == "late-night rainy room. formatted rainy room"
             assert payload["lyrics"] == "[Instrumental]"
-            assert payload["thinking"] is False
+            # GenerationSettings.enable_thinking now defaults to True for ACE-Step 5Hz LM planning.
+            assert payload["thinking"] is True
             assert request.headers["authorization"] == "Bearer secret"
             return httpx.Response(200, json={"task_id": "task-1"})
         if request.method == "POST" and request.url.path == "/query_result":
@@ -587,3 +594,305 @@ def test_http_adapter_does_not_close_injected_client():
     adapter.close()
 
     assert client.close_calls == 0
+
+
+def _adapter_with_spy(handler_requests, body: bytes | None = None):
+    payload = make_wav_bytes() if body is None else body
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        handler_requests.append(request)
+        return httpx.Response(200, content=payload)
+
+    transport = httpx.MockTransport(handler)
+    return AceStepHttpAdapter(base_url="http://gpu.test:8001", transport=transport)
+
+
+def test_bare_path_still_downloads_via_v1_audio():
+    seen: list[httpx.Request] = []
+    adapter = _adapter_with_spy(seen)
+    try:
+        audio, sr = adapter.download_audio("/gen/x.wav")
+    finally:
+        adapter.close()
+    assert seen[0].url.path == "/v1/audio"
+    assert seen[0].url.params["path"] == "/gen/x.wav"
+    assert sr == 22050
+    assert audio.size == 3
+
+
+def test_same_origin_absolute_audio_url_still_works():
+    seen: list[httpx.Request] = []
+    adapter = _adapter_with_spy(seen)
+    try:
+        adapter.download_audio("http://gpu.test:8001/gen/x.wav")
+    finally:
+        adapter.close()
+    assert str(seen[0].url).startswith("http://gpu.test:8001/gen/x.wav")
+
+
+def test_cross_origin_audio_url_is_refused_without_request():
+    seen: list[httpx.Request] = []
+    adapter = _adapter_with_spy(seen)
+    try:
+        with pytest.raises(RuntimeError, match="off-host"):
+            adapter.download_audio("http://169.254.169.254/latest/meta-data/")
+        with pytest.raises(RuntimeError, match="off-host"):
+            adapter.download_audio("//evil.test/x.wav")
+        with pytest.raises(RuntimeError, match="off-host"):
+            adapter.download_audio("file:///etc/passwd")
+    finally:
+        adapter.close()
+    assert seen == []
+
+
+def test_download_audio_caps_oversized_response(monkeypatch):
+    from lofi_focus_tui.generation import http_ace_step
+
+    monkeypatch.setattr(http_ace_step, "MAX_AUDIO_BYTES", 1024)
+    seen: list[httpx.Request] = []
+    adapter = _adapter_with_spy(seen, body=b"x" * 2048)
+    try:
+        with pytest.raises(RuntimeError, match="exceeded"):
+            adapter.download_audio("/gen/big.wav")
+    finally:
+        adapter.close()
+
+
+def test_transport_error_interpolates_exception_message():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("peer reset connection")
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="peer reset connection") as exc_info:
+            adapter.download_audio("/gen/x.wav")
+        assert "{exc}" not in str(exc_info.value)
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize("vocal_mode", ["instrumental", "vocals"])
+def test_http_adapter_honors_enable_thinking_false(vocal_mode):
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads[request.url.path] = json.loads(request.content)
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "caption"}})
+        return httpx.Response(200, json={"task_id": "task-1"})
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        blueprint = make_blueprint().model_copy(update={"vocal_mode": vocal_mode})
+        settings = GenerationSettings(enable_thinking=False)
+        adapter.submit_task(blueprint, duration_seconds=10, settings=settings)
+    finally:
+        adapter.close()
+
+    assert payloads["/release_task"]["thinking"] is False
+
+
+def test_http_adapter_sends_section_arc_lyrics_for_long_instrumental():
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payloads[request.url.path] = json.loads(request.content)
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "caption"}})
+        return httpx.Response(200, json={"task_id": "task-1"})
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        plan = expand_preset(
+            SessionRequest(
+                preset="classic_lofi",
+                duration_minutes=30,
+                energy=EnergyLevel.STEADY,
+                vibe="warm_nostalgia",
+                seed=7,
+            )
+        )
+        blueprint = create_blueprint(plan)
+        adapter.submit_task(blueprint, duration_seconds=180)
+    finally:
+        adapter.close()
+
+    format_lyrics = payloads["/format_input"]["lyrics"]
+    release_lyrics = payloads["/release_task"]["lyrics"]
+    assert format_lyrics == release_lyrics
+    for marker in ("[Intro", "[Main Theme", "[Development", "[Bridge", "[Outro"):
+        assert marker in release_lyrics
+    assert payloads["/release_task"]["thinking"] is True
+
+
+def test_http_adapter_uses_audio_request_format_wav32():
+    """Default audio_request_format is wav32 for delivery-grade transport."""
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "test"}})
+        if request.url.path == "/release_task":
+            payloads["/release_task"] = json.loads(request.content)
+            return httpx.Response(200, json={"task_id": "task-1"})
+        if request.url.path == "/query_result":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "task_id": "task-1",
+                            "status": 1,
+                            "result": json.dumps({"audio_path": "rendered.wav"}),
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio":
+            return httpx.Response(200, content=make_wav_bytes())
+        return httpx.Response(404)
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    try:
+        adapter.generate(make_blueprint(), duration_seconds=1)
+    finally:
+        adapter.close()
+
+    # Default audio_request_format should be "wav32"
+    assert payloads["/release_task"]["audio_format"] == "wav32"
+
+
+def test_http_adapter_uses_audio_request_format_wav_fallback():
+    """Explicit audio_request_format='wav' is passed for older servers."""
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "test"}})
+        if request.url.path == "/release_task":
+            payloads["/release_task"] = json.loads(request.content)
+            return httpx.Response(200, json={"task_id": "task-1"})
+        if request.url.path == "/query_result":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "task_id": "task-1",
+                            "status": 1,
+                            "result": json.dumps({"audio_path": "rendered.wav"}),
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio":
+            return httpx.Response(200, content=make_wav_bytes())
+        return httpx.Response(404)
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    try:
+        settings = GenerationSettings(audio_request_format="wav")
+        adapter.generate(make_blueprint(), duration_seconds=1, settings=settings)
+    finally:
+        adapter.close()
+
+    assert payloads["/release_task"]["audio_format"] == "wav"
+
+
+def test_http_adapter_includes_model_when_set():
+    """Model is included in payload when settings.model is non-empty."""
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "test"}})
+        if request.url.path == "/release_task":
+            payloads["/release_task"] = json.loads(request.content)
+            return httpx.Response(200, json={"task_id": "task-1"})
+        if request.url.path == "/query_result":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "task_id": "task-1",
+                            "status": 1,
+                            "result": json.dumps({"audio_path": "rendered.wav"}),
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio":
+            return httpx.Response(200, content=make_wav_bytes())
+        return httpx.Response(404)
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    try:
+        settings = GenerationSettings(model="acestep-v15-base")
+        adapter.generate(make_blueprint(), duration_seconds=1, settings=settings)
+    finally:
+        adapter.close()
+
+    assert payloads["/release_task"]["model"] == "acestep-v15-base"
+
+
+def test_http_adapter_omits_model_when_empty():
+    """Model is omitted from payload when settings.model is None or empty."""
+    payloads = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/format_input":
+            return httpx.Response(200, json={"data": {"caption": "test"}})
+        if request.url.path == "/release_task":
+            payloads["/release_task"] = json.loads(request.content)
+            return httpx.Response(200, json={"task_id": "task-1"})
+        if request.url.path == "/query_result":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "task_id": "task-1",
+                            "status": 1,
+                            "result": json.dumps({"audio_path": "rendered.wav"}),
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio":
+            return httpx.Response(200, content=make_wav_bytes())
+        return httpx.Response(404)
+
+    adapter = AceStepHttpAdapter(
+        base_url="http://ace.test",
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    try:
+        settings = GenerationSettings(model=None)
+        adapter.generate(make_blueprint(), duration_seconds=1, settings=settings)
+    finally:
+        adapter.close()
+
+    assert "model" not in payloads["/release_task"]

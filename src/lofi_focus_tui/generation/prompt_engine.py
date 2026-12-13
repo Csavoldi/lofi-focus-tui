@@ -1,7 +1,38 @@
+import re
+
 from lofi_focus_tui.domain import CompositionBlueprint, EnergyLevel
+from lofi_focus_tui.generation.vibe_engine import (
+    VIBE_PROFILES,
+    compose_section_arc_lyrics,
+    parse_vibe_text,
+    resolve_vibe_vector,
+)
+from lofi_focus_tui.options import TEXTURE_OPTIONS
 
 MAX_PROMPT_LENGTH = 1024
+MAX_CORE_TAGS = 12
 SEPARATOR = ". "
+_PAD_BED_MARKER = "sustained warm pad bed"
+
+_NEGATION_WORD_RE = re.compile(r"\b(?:not|no|never|without|less)\b", re.IGNORECASE)
+_CLEAN_PATINA_RE = re.compile(
+    r"\b(?:polished|studio|digital|crystalline|hi-fi|hifi|clean(?!(?:-guitar|\s+guitar)))\b",
+    re.IGNORECASE,
+)
+_DUSTY_PATINA_RE = re.compile(
+    r"\b(?:dusty|vinyl|tape|crackle|analog|saturation|wobble)\b",
+    re.IGNORECASE,
+)
+_DRY_SPACE_RE = re.compile(
+    r"\b(?:intimate|close-mic|close\s+mic|dry|tight\s+room)\b",
+    re.IGNORECASE,
+)
+_WIDE_SPACE_RE = re.compile(
+    r"\b(?:reverb|cavernous|ambient|spacious|cosmic|vast|wide|hall)\b",
+    re.IGNORECASE,
+)
+_PATINA_OVERLAP_TERMS = ("vinyl", "tape", "dusty", "crackle")
+_SPACE_OVERLAP_TERMS = ("reverb", "close-mic", "close mic", "intimate")
 
 _ENERGY_CAPTION_WORDS = {
     EnergyLevel.LOW: "mellow",
@@ -130,48 +161,198 @@ def append_prompt_parts(parts) -> str:
     return result
 
 
-def compose_local_prompt(blueprint: CompositionBlueprint) -> str:
+def _has_patina_conflict(existing_text: str, candidate: str) -> bool:
+    if not candidate:
+        return True
+    existing_clean = bool(_CLEAN_PATINA_RE.search(existing_text))
+    existing_dusty = bool(_DUSTY_PATINA_RE.search(existing_text))
+    candidate_clean = bool(_CLEAN_PATINA_RE.search(candidate))
+    candidate_dusty = bool(_DUSTY_PATINA_RE.search(candidate))
+    if (existing_clean and candidate_dusty) or (existing_dusty and candidate_clean):
+        return True
+    lowered_candidate = candidate.lower()
+    return any(
+        term in existing_text and term in lowered_candidate for term in _PATINA_OVERLAP_TERMS
+    )
+
+
+def _has_space_conflict(existing_text: str, candidate: str) -> bool:
+    if not candidate:
+        return True
+    existing_dry = bool(_DRY_SPACE_RE.search(existing_text))
+    existing_wide = bool(_WIDE_SPACE_RE.search(existing_text))
+    candidate_dry = bool(_DRY_SPACE_RE.search(candidate))
+    candidate_wide = bool(_WIDE_SPACE_RE.search(candidate))
+    if (existing_dry and candidate_wide) or (existing_wide and candidate_dry):
+        return True
+    lowered_candidate = candidate.lower()
+    return any(
+        term in existing_text and term in lowered_candidate for term in _SPACE_OVERLAP_TERMS
+    )
+
+
+def _clean_user_atmosphere(raw_prompt: str) -> str:
+    text = raw_prompt.strip()
+    if not text:
+        return ""
+    if _NEGATION_WORD_RE.search(text):
+        return parse_vibe_text(text).cleaned_prompt
+    return text
+
+
+def _budget_core_tags(
+    blueprint: CompositionBlueprint,
+    tempo_phrase: str,
+) -> tuple[list[str], list[str]]:
     genre = (
         "instrumental lo-fi"
         if blueprint.vocal_mode == "instrumental"
         else "lo-fi with vocals"
     )
     mood = _ENERGY_CAPTION_WORDS[blueprint.energy]
-    instruments = _clean_items(
-        [
-            blueprint.motif,
-            blueprint.drum_feel,
-            blueprint.bass_behavior,
-            *blueprint.texture_layers,
-        ]
-    )
+    anchor = f"{mood} {genre}"
+
+    seen: set[str] = set()
+    pre_colon: list[str] = []
+    for tag in _clean_items(blueprint.genre_tags.split(",")):
+        key = tag.lower()
+        if key not in seen and key != anchor.lower():
+            seen.add(key)
+            pre_colon.append(tag)
+
+    vibe_mood = blueprint.vibe_mood.strip()
+    if vibe_mood:
+        mood_key = vibe_mood.lower()
+        if mood_key not in seen and mood_key != anchor.lower():
+            seen.add(mood_key)
+            pre_colon.append(vibe_mood)
+
+    seen.add(anchor.lower())
+    pre_colon.append(anchor)
+
+    core_instruments: list[str] = []
+    for tag in _clean_items([blueprint.motif, blueprint.drum_feel, blueprint.bass_behavior]):
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            core_instruments.append(tag)
+
+    droppables: list[tuple[str, str]] = []
+    kept_textures: list[str] = []
+    for tag in _clean_items(blueprint.texture_layers):
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            kept_textures.append(tag)
+            kind = "pad_bed" if key == _PAD_BED_MARKER else "aux"
+            droppables.append((tag, kind))
+
+    existing_text = " ".join([*pre_colon, *core_instruments, *kept_textures]).lower()
+
+    # Resolve effective texture phrase from TEXTURE_OPTIONS and add to budget
+    # before vibe_patina (conflict-guarded so patina does not duplicate texture cues).
+    texture_phrase = ""
+    if blueprint.texture and blueprint.texture in TEXTURE_OPTIONS:
+        texture_phrase = TEXTURE_OPTIONS[blueprint.texture].caption_phrase.strip()
+    if texture_phrase and texture_phrase.lower() not in seen:
+        seen.add(texture_phrase.lower())
+        droppables.append((texture_phrase, "texture"))
+
+    articulation = blueprint.vibe_articulation.strip()
+    if articulation and articulation.lower() not in seen:
+        seen.add(articulation.lower())
+        droppables.append((articulation, "articulation"))
+
+    space = blueprint.vibe_space.strip()
+    if space and space.lower() not in seen and not _has_space_conflict(existing_text, space):
+        seen.add(space.lower())
+        droppables.append((space, "space"))
+
+    # Patina is suppressed when texture already covers similar cues (conflict guard).
+    patina = blueprint.vibe_patina.strip()
+    if (
+        patina
+        and patina.lower() not in seen
+        and not _has_patina_conflict(existing_text, patina)
+        and not (texture_phrase and _has_patina_conflict(texture_phrase, patina))
+    ):
+        seen.add(patina.lower())
+        droppables.append((patina, "patina"))
+
+    reserved_tempo = 1 if tempo_phrase else 0
+    drop_order = ("patina", "space", "texture", "aux", "articulation", "pad_bed")
+    while len(pre_colon) + len(core_instruments) + len(droppables) + reserved_tempo > MAX_CORE_TAGS:
+        dropped = False
+        for kind in drop_order:
+            for index in range(len(droppables) - 1, -1, -1):
+                if droppables[index][1] == kind:
+                    droppables.pop(index)
+                    dropped = True
+                    break
+            if dropped:
+                break
+        if not dropped:
+            break
+
+    post_colon = [*core_instruments, *(tag for tag, _ in droppables)]
+    return pre_colon, post_colon
+
+
+def compose_local_prompt(blueprint: CompositionBlueprint) -> str:
+    tempo_phrase = _qualitative_tempo(blueprint.tempo_bpm)
     # Caption slots follow the community-validated order for ACE-Step:
-    # genre/style tags, lead instruments, qualitative tempo, vibe, then the
-    # arrangement description. The preset's genre words lead so they survive
-    # truncation, and the user's own wording slots in as atmosphere.
-    genre_bits = [tag.strip() for tag in blueprint.genre_tags.split(",") if tag.strip()]
-    style = ", ".join([*genre_bits, f"{mood} {genre}"])
-    parts = [f"{style}: {', '.join(instruments)}" if instruments else style]
-    parts.append(_qualitative_tempo(blueprint.tempo_bpm))
+    # genre/style tags, mood/instrumental anchor, lead instruments and vibe
+    # descriptors (capped at MAX_CORE_TAGS), qualitative tempo, smoothness pad
+    # bed, cleaned user atmosphere, focus, section, and positive continuity.
+    pre_colon, post_colon = _budget_core_tags(blueprint, tempo_phrase)
+    style = ", ".join(pre_colon)
+    parts = [f"{style}: {', '.join(post_colon)}" if post_colon else style]
+    parts.append(tempo_phrase)
     parts.append(_SMOOTHNESS_PHRASES.get(blueprint.energy, ""))
     if blueprint.quality_adjustments:
         parts.append(", ".join(blueprint.quality_adjustments))
-    parts.append(blueprint.prompt.strip())
+    parts.append(_clean_user_atmosphere(blueprint.prompt))
     parts.append(_FOCUS_CAPTION_PHRASES.get(blueprint.focus, ""))
     parts.append(_SECTION_CAPTION_PHRASES.get(blueprint.section.strip(), ""))
     parts.append(_continuity_phrase(blueprint))
     return append_prompt_parts(parts)
 
 
-def compose_instrumental_lyrics(blueprint: CompositionBlueprint) -> str:
+def compose_instrumental_lyrics(
+    blueprint: CompositionBlueprint,
+    duration_seconds: int | None = None,
+) -> str:
     if blueprint.vocal_mode != "instrumental":
         return ""
     section = blueprint.section.strip()
-    tag = _SECTION_LYRICS_TAGS.get(section)
-    if not tag:
+    vibe_name = (
+        blueprint.vibe
+        if blueprint.vibe == "auto" or blueprint.vibe in VIBE_PROFILES
+        else "auto"
+    )
+    vector, _ = resolve_vibe_vector(
+        vibe=vibe_name,
+        prompt=blueprint.prompt,
+        preset="",
+        energy=blueprint.energy.value,
+    )
+    if section:
+        if section not in _SECTION_LYRICS_TAGS:
+            return "[Instrumental]"
+        return compose_section_arc_lyrics(
+            duration_seconds=int(duration_seconds or 0),
+            energy=blueprint.energy.value,
+            vector=vector,
+            section=section,
+        )
+    if duration_seconds is None:
         return "[Instrumental]"
-    modifier = _ENERGY_LYRICS_MODIFIERS[blueprint.energy]
-    return f"[{tag} - {modifier}]"
+    return compose_section_arc_lyrics(
+        duration_seconds=int(duration_seconds),
+        energy=blueprint.energy.value,
+        vector=vector,
+        section="",
+    )
 
 
 def key_scale_for_metadata(key_center: str) -> str:

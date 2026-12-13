@@ -54,4 +54,9 @@ def expand_preset(request: SessionRequest) -> SessionPlan:
         ],
         prompt=request.prompt,
         vocal_mode=request.vocal_mode,
+        vibe=request.vibe,
+        texture=request.texture,
+        keys_choice=request.keys_choice,
+        drums_choice=request.drums_choice,
+        bass_choice=request.bass_choice,
     )

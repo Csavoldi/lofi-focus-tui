@@ -124,3 +124,108 @@ def test_run_diagnostics_distinguishes_wrong_service_on_the_port(tmp_path):
     assert service.status == "warn"
     assert "another HTTP service answers" in service.message
     assert "/release_task" in service.message
+
+
+def test_run_diagnostics_warns_on_plaintext_remote_http_with_api_key(tmp_path):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[generation]\nbackend = "ace-step-http"\n'
+        '[ace_step_http]\nbase_url = "http://192.0.2.5:8001"\napi_key = "secret"\n',
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+
+    checks = run_diagnostics(
+        config_path=config_path,
+        cache_dir=tmp_path / "cache",
+        import_checker=lambda module: False,
+        service_probe=lambda base_url: True,
+    )
+
+    by_name = {check.name: check for check in checks}
+    assert by_name["transport"].status == "warn"
+    assert "Bearer key travels in cleartext to 192.0.2.5" in by_name["transport"].message
+    assert by_name["config permissions"].status == "ok"
+
+
+def test_run_diagnostics_accepts_https_remote_service(tmp_path):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[generation]\nbackend = "ace-step-http"\n'
+        '[ace_step_http]\nbase_url = "https://gpu.example:8443"\n',
+        encoding="utf-8",
+    )
+
+    checks = run_diagnostics(
+        config_path=config_path,
+        cache_dir=tmp_path / "cache",
+        import_checker=lambda module: False,
+        service_probe=lambda base_url: True,
+    )
+
+    by_name = {check.name: check for check in checks}
+    assert by_name["transport"].status == "ok"
+    assert "config permissions" not in by_name
+
+
+def test_run_diagnostics_warns_on_world_readable_config_with_api_key(tmp_path):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[generation]\nbackend = "mock"\n[runpod]\napi_key = "secret"\n',
+        encoding="utf-8",
+    )
+    config_path.chmod(0o644)
+
+    checks = run_diagnostics(
+        config_path=config_path,
+        cache_dir=tmp_path / "cache",
+        import_checker=lambda module: False,
+    )
+
+    by_name = {check.name: check for check in checks}
+    perms = by_name["config permissions"]
+    assert perms.status == "warn"
+    assert "chmod 600" in perms.message
+
+
+def test_run_diagnostics_warns_on_disabled_enable_thinking(tmp_path):
+    """Diagnostics warns when enable_thinking is False."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[generation]\nbackend = \"ace-step-http\"\nenable_thinking = false\n",
+        encoding="utf-8",
+    )
+
+    checks = run_diagnostics(
+        config_path=config_path,
+        cache_dir=tmp_path / "cache",
+        import_checker=lambda module: False,
+        service_probe=lambda base_url: True,
+    )
+
+    by_name = {check.name: check for check in checks}
+    settings = by_name["generation settings"]
+    assert settings.status == "warn"
+    assert "enable_thinking=false" in settings.message
+    assert "5Hz LM planning disabled" in settings.message
+
+
+def test_run_diagnostics_ok_with_enable_thinking_true(tmp_path):
+    """Diagnostics reports ok when enable_thinking is True (default)."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[generation]\nbackend = \"ace-step-http\"\nenable_thinking = true\n",
+        encoding="utf-8",
+    )
+
+    checks = run_diagnostics(
+        config_path=config_path,
+        cache_dir=tmp_path / "cache",
+        import_checker=lambda module: False,
+        service_probe=lambda base_url: True,
+    )
+
+    by_name = {check.name: check for check in checks}
+    settings = by_name["generation settings"]
+    assert settings.status == "ok"
+    assert "enable_thinking" not in settings.message

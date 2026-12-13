@@ -12,6 +12,15 @@ except ImportError:  # pragma: no cover - compatibility for Python 3.10
 from lofi_focus_tui.domain import EnergyLevel
 
 
+class TextureValue(StrEnum):
+    CLEAN = "clean"
+    VINYL_CRACKLE = "vinyl_crackle"
+    TAPE_SATURATION = "tape_saturation"
+    WARM_ANALOG = "warm_analog"
+    CASSETTE = "cassette"
+    ROOM_AIR = "room_air"
+
+
 class FocusValue(StrEnum):
     DEEP_WORK = "deep_work"
     READING = "reading"
@@ -40,6 +49,19 @@ class StyleValue(StrEnum):
     NEON_RETRO = "neon, retro"
 
 
+class VibeValue(StrEnum):
+    AUTO = "auto"
+    WARM_NOSTALGIA = "warm_nostalgia"
+    RAINY_MELANCHOLY = "rainy_melancholy"
+    MIDNIGHT_FLOW = "midnight_flow"
+    SUNLIT_CALM = "sunlit_calm"
+    DREAMY_DRIFT = "dreamy_drift"
+    COZY_HEARTH = "cozy_hearth"
+    NEON_DRIVE = "neon_drive"
+    BITTERSWEET_DUSK = "bittersweet_dusk"
+    WEIGHTLESS_COSMOS = "weightless_cosmos"
+
+
 @dataclass(frozen=True, slots=True)
 class FocusOption:
     value: FocusValue
@@ -65,6 +87,9 @@ class PresetOption:
     genre_tags: str
     tempo_range: tuple[int, int]
     variants: tuple[PresetVariant, ...]
+    # Texture cycler default: the starting texture when the user opens the
+    # texture cycler without picking a value yet.
+    default_texture: str = "clean"
 
 
 OptionValue = TypeVar("OptionValue")
@@ -74,6 +99,12 @@ OptionValue = TypeVar("OptionValue")
 class DescribedOption(Generic[OptionValue]):
     value: OptionValue
     description: str
+
+@dataclass(frozen=True, slots=True)
+class TextureOption:
+    value: TextureValue
+    description: str
+    caption_phrase: str
 
 
 FOCUS_OPTIONS = {
@@ -161,6 +192,7 @@ PRESET_OPTIONS = {
                 "smooth rounded bass",
             ),
         ),
+        TextureValue.VINYL_CRACKLE,
     ),
     MusicPresetValue.NEO_SOUL: PresetOption(
         MusicPresetValue.NEO_SOUL,
@@ -219,6 +251,7 @@ PRESET_OPTIONS = {
                 "mellow round melodic bass",
             ),
         ),
+        TextureValue.WARM_ANALOG,
     ),
     MusicPresetValue.AMBIENT_TAPE: PresetOption(
         MusicPresetValue.AMBIENT_TAPE,
@@ -277,6 +310,7 @@ PRESET_OPTIONS = {
                 "warm sustained low movement",
             ),
         ),
+        TextureValue.TAPE_SATURATION,
     ),
     MusicPresetValue.JAZZ_VINYL: PresetOption(
         MusicPresetValue.JAZZ_VINYL,
@@ -335,6 +369,7 @@ PRESET_OPTIONS = {
                 "firm walking upright movement",
             ),
         ),
+        TextureValue.VINYL_CRACKLE,
     ),
     MusicPresetValue.LOFI_HOUSE: PresetOption(
         MusicPresetValue.LOFI_HOUSE,
@@ -393,6 +428,7 @@ PRESET_OPTIONS = {
                 "bouncing warm bassline",
             ),
         ),
+        TextureValue.TAPE_SATURATION,
     ),
     MusicPresetValue.SYNTHWAVE: PresetOption(
         MusicPresetValue.SYNTHWAVE,
@@ -451,6 +487,7 @@ PRESET_OPTIONS = {
                 "rolling synth bass",
             ),
         ),
+        TextureValue.CLEAN,
     ),
     MusicPresetValue.CITY_POP: PresetOption(
         MusicPresetValue.CITY_POP,
@@ -509,6 +546,7 @@ PRESET_OPTIONS = {
                 "mellow fingered bassline",
             ),
         ),
+        TextureValue.CLEAN,
     ),
     MusicPresetValue.BOOM_BAP: PresetOption(
         MusicPresetValue.BOOM_BAP,
@@ -567,6 +605,7 @@ PRESET_OPTIONS = {
                 "warm subby bass",
             ),
         ),
+        TextureValue.VINYL_CRACKLE,
     ),
     MusicPresetValue.PEACEFUL_PIANO: PresetOption(
         MusicPresetValue.PEACEFUL_PIANO,
@@ -625,6 +664,7 @@ PRESET_OPTIONS = {
                 "round low piano notes",
             ),
         ),
+        TextureValue.ROOM_AIR,
     ),
 }
 
@@ -670,6 +710,82 @@ STYLE_OPTIONS = {
     ),
 }
 
+VIBE_OPTIONS = {
+    VibeValue.AUTO: DescribedOption(
+        VibeValue.AUTO,
+        "follows preset, energy, and free-form vibe text",
+    ),
+    VibeValue.WARM_NOSTALGIA: DescribedOption(
+        VibeValue.WARM_NOSTALGIA,
+        "golden-hour tape warmth, fond and unhurried",
+    ),
+    VibeValue.RAINY_MELANCHOLY: DescribedOption(
+        VibeValue.RAINY_MELANCHOLY,
+        "overcast window rain, tender minor harmony",
+    ),
+    VibeValue.MIDNIGHT_FLOW: DescribedOption(
+        VibeValue.MIDNIGHT_FLOW,
+        "focused nocturnal groove, sleek and steady",
+    ),
+    VibeValue.SUNLIT_CALM: DescribedOption(
+        VibeValue.SUNLIT_CALM,
+        "open morning light, airy major warmth",
+    ),
+    VibeValue.DREAMY_DRIFT: DescribedOption(
+        VibeValue.DREAMY_DRIFT,
+        "soft floating haze, wide reverbed tails",
+    ),
+    VibeValue.COZY_HEARTH: DescribedOption(
+        VibeValue.COZY_HEARTH,
+        "intimate close-mic room, crackly and safe",
+    ),
+    VibeValue.NEON_DRIVE: DescribedOption(
+        VibeValue.NEON_DRIVE,
+        "crisp nocturnal pulse, electric retro sheen",
+    ),
+    VibeValue.BITTERSWEET_DUSK: DescribedOption(
+        VibeValue.BITTERSWEET_DUSK,
+        "wistful twilight chords, tender resolve",
+    ),
+    VibeValue.WEIGHTLESS_COSMOS: DescribedOption(
+        VibeValue.WEIGHTLESS_COSMOS,
+        "vast slow horizon, crystalline ambient expanse",
+    ),
+}
+
+TEXTURE_OPTIONS = {
+    TextureValue.CLEAN: TextureOption(
+        TextureValue.CLEAN,
+        "clean studio polish",
+        "clean studio clarity",
+    ),
+    TextureValue.VINYL_CRACKLE: TextureOption(
+        TextureValue.VINYL_CRACKLE,
+        "vinyl crackle",
+        "vinyl crackle",
+    ),
+    TextureValue.TAPE_SATURATION: TextureOption(
+        TextureValue.TAPE_SATURATION,
+        "tape saturation",
+        "tape saturation",
+    ),
+    TextureValue.WARM_ANALOG: TextureOption(
+        TextureValue.WARM_ANALOG,
+        "warm analog character",
+        "warm analog character",
+    ),
+    TextureValue.CASSETTE: TextureOption(
+        TextureValue.CASSETTE,
+        "soft cassette fuzz",
+        "soft cassette fuzz",
+    ),
+    TextureValue.ROOM_AIR: TextureOption(
+        TextureValue.ROOM_AIR,
+        "gentle room air",
+        "gentle room air",
+    ),
+}
+
 LEGACY_FOCUS_VALUES = {value.value for value in FocusValue}
 
 __all__ = [
@@ -686,4 +802,9 @@ __all__ = [
     "MusicPresetValue",
     "STYLE_OPTIONS",
     "StyleValue",
+    "TEXTURE_OPTIONS",
+    "TextureOption",
+    "TextureValue",
+    "VIBE_OPTIONS",
+    "VibeValue",
 ]

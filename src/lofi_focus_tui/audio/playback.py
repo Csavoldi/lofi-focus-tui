@@ -13,12 +13,14 @@ class PlaybackManager:
         self.player = player or NullPlayer()
         self.volume = max(0.0, min(1.0, float(volume)))
         self.fade_seconds = fade_seconds
+        self.loop = False
         self.current: GenerationResult | None = None
         self.paused = False
         self.last_error: str | None = None
 
     def load(self, result: GenerationResult) -> None:
         playback_audio = apply_fade(result.audio, result.sample_rate, self.fade_seconds)
+        self._sync_player_loop()
         try:
             self.player.play(playback_audio, result.sample_rate, self.volume)
             self.last_error = None
@@ -29,9 +31,23 @@ class PlaybackManager:
             except Exception:
                 pass
             self.player = NullPlayer()
+            self._sync_player_loop()
             self.player.play(playback_audio, result.sample_rate, self.volume)
         self.current = result
         self.paused = False
+
+    def set_loop(self, enabled: bool) -> bool:
+        self.loop = bool(enabled)
+        self._sync_player_loop()
+        return self.loop
+
+    def toggle_loop(self) -> bool:
+        return self.set_loop(not self.loop)
+
+    def _sync_player_loop(self) -> None:
+        setter = getattr(self.player, "set_loop", None)
+        if callable(setter):
+            setter(self.loop)
 
     @property
     def mode(self) -> str:
@@ -85,3 +101,12 @@ class PlaybackManager:
     @property
     def duration_seconds(self) -> float:
         return self.player.duration_seconds() if self.current is not None else 0.0
+
+    @property
+    def finished(self) -> bool:
+        if self.current is None or self.paused or self.loop:
+            return False
+        if getattr(self.player, "state", None) != "stopped":
+            return False
+        duration = self.duration_seconds
+        return duration > 0.0 and self.position_seconds >= duration

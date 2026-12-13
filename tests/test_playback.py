@@ -398,3 +398,67 @@ def test_sounddevice_player_closes_stream_when_start_fails(monkeypatch):
     assert fake_sounddevice.streams[0].stopped is True
     assert fake_sounddevice.streams[0].closed is True
     assert player._stream is None
+
+
+def test_playback_manager_toggle_loop_syncs_player():
+    player = NullPlayer()
+    manager = PlaybackManager(player=player)
+
+    assert manager.loop is False
+    assert manager.toggle_loop() is True
+    assert player.loop is True
+    assert manager.toggle_loop() is False
+    assert player.loop is False
+
+
+def test_playback_manager_finished_detects_end_of_track():
+    player = NullPlayer()
+    manager = PlaybackManager(player=player)
+    manager.load(make_result())
+
+    assert manager.finished is False
+    player.seek(10.0)
+    player.stop()
+    assert manager.finished is True
+
+    manager.set_loop(True)
+    assert manager.finished is False
+
+
+def test_sounddevice_player_loops_seamlessly_without_stopping(monkeypatch):
+    class FakeStream:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakeSoundDevice:
+        def __init__(self) -> None:
+            self.streams = []
+            self.CallbackStop = RuntimeError
+
+        def OutputStream(self, **kwargs):
+            stream = FakeStream(**kwargs)
+            self.streams.append(stream)
+            return stream
+
+    fake_sounddevice = FakeSoundDevice()
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sounddevice)
+    player = SoundDevicePlayer()
+    player.set_loop(True)
+    player.play(np.array([0.2, 0.4], dtype=np.float32), 44100, volume=0.5)
+
+    outdata = np.empty((5, 1), dtype=np.float32)
+    fake_sounddevice.streams[0].kwargs["callback"](outdata, 5, None, None)
+
+    np.testing.assert_allclose(
+        outdata, np.array([[0.1], [0.2], [0.1], [0.2], [0.1]], dtype=np.float32)
+    )
+    assert player.state == "playing"

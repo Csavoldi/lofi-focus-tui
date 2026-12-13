@@ -22,9 +22,13 @@ def test_console_scripts_expose_only_process_local_commands():
     with (PROJECT_ROOT / "pyproject.toml").open("rb") as project_file:
         project = tomllib.load(project_file)
 
+    # lofi-serve is the loopback-only control daemon for the ratatui client:
+    # stdlib http.server, binds 127.0.0.1 by default, no new dependencies —
+    # still process-local, not a network-facing service.
     assert project["project"]["scripts"] == {
         "lofi": "lofi_focus_tui.cli:main",
         "lofi-doctor": "lofi_focus_tui.diagnostics:main",
+        "lofi-serve": "lofi_focus_tui.serve:main",
     }
 
 

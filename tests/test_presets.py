@@ -215,3 +215,50 @@ def test_expand_preset_energy_shifts_tempo_within_preset_range(preset, expected)
     }
 
     assert ranges == expected
+
+
+def test_expand_preset_defaults_and_propagates_vibe():
+    default_plan = expand_preset(
+        SessionRequest(preset="classic_lofi", duration_minutes=30, energy="steady")
+    )
+    assert default_plan.vibe == "auto"
+
+    named_plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy="steady",
+            vibe="rainy_melancholy",
+        )
+    )
+    assert named_plan.vibe == "rainy_melancholy"
+
+
+def test_expand_preset_threads_texture_and_pins_to_plan():
+    request = SessionRequest(
+        preset="classic_lofi",
+        duration_minutes=30,
+        energy="steady",
+        texture="vinyl_crackle",
+        keys_choice="dusty electric-piano figure",
+        drums_choice="soft swung lofi backbeat",
+        bass_choice="round sustained bass",
+    )
+    plan = expand_preset(request)
+    assert plan.texture == "vinyl_crackle"
+    assert plan.keys_choice == "dusty electric-piano figure"
+    assert plan.drums_choice == "soft swung lofi backbeat"
+    assert plan.bass_choice == "round sustained bass"
+
+
+def test_expand_preset_defaults_texture_and_pins_to_none():
+    request = SessionRequest(
+        preset="classic_lofi",
+        duration_minutes=30,
+        energy="steady",
+    )
+    plan = expand_preset(request)
+    assert plan.texture is None
+    assert plan.keys_choice is None
+    assert plan.drums_choice is None
+    assert plan.bass_choice is None
