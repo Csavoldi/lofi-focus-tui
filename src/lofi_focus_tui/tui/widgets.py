@@ -156,6 +156,16 @@ def render_status(status: BackendStatus, theme: Theme | None = None) -> Text:
         lines.append(
             _field_line("chunks", f"{status.chunk_index}/{status.chunk_count}", theme.value)
         )
+    if status.generating and state in ("playing", "paused"):
+        pct = round(status.generation_progress * 100)
+        label_val = f"{pct}% {status.generation_message}".strip()
+        lines.append(_bar_line("next gen", label_val, status.generation_progress, theme))
+    elif status.queued_preset:
+        lines.append(
+            _field_line("up next", f"{status.queued_preset} (press n to play now)", theme.accent)
+        )
+    elif status.generation_error and state in ("playing", "paused"):
+        lines.append(_field_line("next err", status.generation_error, theme.error))
     return _join_lines(lines)
 
 

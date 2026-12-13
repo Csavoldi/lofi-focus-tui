@@ -205,10 +205,54 @@ def test_rerun_echoes_request_and_starts_session(daemon):
     )
     assert result["ok"] is True
     assert result["request"]["duration_minutes"] == 25
-    assert result["status"]["state"] == "generating"
-    wait_state(base, {"playing"})
-    records = get(base, "/history")["records"]
-    assert len(records) == 2
+    assert result["status"]["state"] == "playing"
+    assert result["status"]["generating"] is True
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        records = get(base, "/history")["records"]
+        if len(records) == 2 and not get(base, "/status")["status"]["generating"]:
+            break
+        time.sleep(0.05)
+    assert len(get(base, "/history")["records"]) == 2
+
+
+def test_background_generate_and_play_next_and_cancel_endpoints(daemon):
+    base, _ = daemon
+    post(base, "/session/start", start_payload())
+    first = wait_state(base, {"playing"})
+    first_id = first["active_session_id"]
+
+    # Starting another session while playing keeps playback active and queues the next track.
+    started = post(base, "/session/start", start_payload(preset="neo_soul"))
+    assert started["ok"] is True
+    assert started["status"]["state"] == "playing"
+    assert started["status"]["active_session_id"] == first_id
+
+    deadline = time.monotonic() + 10
+    queued_id = None
+    while time.monotonic() < deadline:
+        st = get(base, "/status")["status"]
+        if not st["generating"] and st["queued_session_id"]:
+            queued_id = st["queued_session_id"]
+            assert st["queued_preset"] == "neo_soul"
+            break
+        time.sleep(0.05)
+    assert queued_id and queued_id != first_id
+
+    promoted = post(base, "/session/next")
+    assert promoted["ok"] is True
+    assert promoted["status"]["state"] == "playing"
+    assert promoted["status"]["active_session_id"] == queued_id
+    assert promoted["status"]["queued_session_id"] is None
+
+    # Starting and cancelling background generation keeps current playback untouched.
+    post(base, "/session/start", start_payload(preset="jazz_vinyl"))
+    cancelled = post(base, "/generation/cancel")
+    assert cancelled["ok"] is True
+    assert cancelled["status"]["state"] == "playing"
+    assert cancelled["status"]["active_session_id"] == queued_id
+    assert cancelled["status"]["generating"] is False
+    assert cancelled["status"]["queued_session_id"] is None
 
 
 def test_invalid_start_returns_400(daemon):

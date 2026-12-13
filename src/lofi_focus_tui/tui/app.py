@@ -185,6 +185,7 @@ class LofiFocusApp(App[None]):
         ("comma", "rewind", "Rewind"),
         ("full_stop", "forward", "Forward"),
         ("0", "restart", "Restart"),
+        ("n", "play_next", "Next"),
         ("l", "toggle_loop", "Loop"),
         ("f", "toggle_favorite", "Favorite"),
         ("e", "show_export", "Export"),
@@ -430,6 +431,15 @@ class LofiFocusApp(App[None]):
     async def action_restart(self) -> None:
         self.status = self.session_manager.restart_playback()
         self._refresh_display()
+
+    async def action_play_next(self) -> None:
+        try:
+            self.status = self.session_manager.play_next()
+        except Exception as exc:
+            self.notify(escape(str(exc)), severity="warning")
+            return
+        self._refresh_display()
+        self.notify("playing queued session")
 
     async def action_toggle_loop(self) -> None:
         self.status = self.session_manager.toggle_loop()

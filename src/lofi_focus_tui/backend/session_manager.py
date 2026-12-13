@@ -1,6 +1,6 @@
 import re
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from inspect import signature
 from json import dumps, loads
@@ -45,6 +45,17 @@ from lofi_focus_tui.prompt_safety import map_style_tags
 from lofi_focus_tui.quality import AudioboxAnalyzer, QualityReport, build_report
 
 
+@dataclass(frozen=True)
+class _QueuedSession:
+    session_id: str
+    preset: str
+    result: GenerationResult
+    output_path: str | None
+    chunk_count: int
+    device_backend: str
+    task_id: str
+
+
 class SessionManager:
     _SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
@@ -85,6 +96,8 @@ class SessionManager:
         self._tasks: dict[str, GenerationTask] = {}
         self._futures: set[Future[None]] = set()
         self._active_future: Future[None] | None = None
+        self._generation_task_id: str | None = None
+        self._queued_session: _QueuedSession | None = None
         self._running_tasks = 0
         self._closed = False
         self._resources_closed = False
@@ -101,40 +114,44 @@ class SessionManager:
         )
 
     def health(self) -> BackendStatus:
+        should_advance = False
         with self._lock:
             if (
                 self._status.state == BackendState.PLAYING
                 and getattr(self.playback, "finished", False)
             ):
-                self._status = self._status.model_copy(
-                    update={"state": BackendState.READY, "message": "finished"}
-                )
+                if self._queued_session is not None:
+                    should_advance = True
+                else:
+                    self._status = self._status.model_copy(
+                        update={"state": BackendState.READY, "message": "finished"}
+                    )
+        if should_advance:
+            advanced = self._promote_queued_session()
+            if advanced is not None:
+                return advanced
+        with self._lock:
             status = self._status.model_copy()
             live_fields = self._live_generation_fields_locked(status)
         return status.model_copy(update={**live_fields, **self._playback_status_fields()})
 
-    def _live_generation_fields_locked(self, status: BackendStatus) -> dict[str, float | str]:
-        """Animate progress while a generation runs.
-
-        The remote backends expose no progress channel, so the stored status
-        would otherwise sit at a fixed value for the whole wait. Derived fields
-        creep asymptotically toward the next chunk boundary and never overtake
-        real chunk completions.
-        """
-        if status.state != BackendState.GENERATING or status.chunk_count == 0:
-            return {}
-        if self._generation_started is None:
-            return {}
-        now = monotonic()
+    def _compute_live_progress(
+        self,
+        chunk_index: int,
+        chunk_count: int,
+        stored_progress: float,
+        stored_message: str,
+        now: float,
+    ) -> tuple[float, str | None]:
         elapsed = now - self._generation_started
-        if status.chunk_index >= status.chunk_count:
-            progress = min(0.99, max(0.95, status.progress))
+        if chunk_index >= chunk_count:
+            progress = min(0.99, max(0.95, stored_progress))
             if now - self._status_message_at < 4.0:
-                return {"progress": progress}
-            stage = re.sub(r",\s*\d+s elapsed$", "", status.message).strip()
+                return progress, None
+            stage = re.sub(r",\s*\d+s elapsed$", "", stored_message).strip()
             if not stage or stage.startswith(("generated chunk", "generating")):
                 stage = "finalizing audio"
-            return {"progress": progress, "message": f"{stage}, {int(elapsed)}s elapsed"}
+            return progress, f"{stage}, {int(elapsed)}s elapsed"
         chunk_elapsed = now - self._chunk_started if self._chunk_started is not None else elapsed
         expected = 15.0
         if self._chunk_seconds:
@@ -142,20 +159,57 @@ class SessionManager:
             # audio duration plus fixed overhead; used only as the crawl rate.
             expected = max(15.0, 0.5 * self._chunk_seconds + 15.0)
         fraction = 1.0 - exp(-chunk_elapsed / expected)
-        share = (status.chunk_index + 0.95 * fraction) / status.chunk_count
+        share = (chunk_index + 0.95 * fraction) / chunk_count
         progress = min(0.95, 0.05 + 0.9 * share)
-        # Keep freshly published status messages (chunk completions, retry
-        # notices) visible for a few seconds before the elapsed ticker
-        # takes the message line back.
         if now - self._status_message_at < 4.0:
-            return {"progress": progress}
+            return progress, None
         chunk_label = ""
-        if status.chunk_count > 1:
-            chunk_label = f"chunk {status.chunk_index + 1}/{status.chunk_count}, "
-        message = f"generating {chunk_label}{int(elapsed)}s elapsed"
-        return {"progress": progress, "message": message}
+        if chunk_count > 1:
+            chunk_label = f"chunk {chunk_index + 1}/{chunk_count}, "
+        return progress, f"generating {chunk_label}{int(elapsed)}s elapsed"
 
-    def start_session(self, request: SessionRequest) -> BackendStatus:
+    def _live_generation_fields_locked(self, status: BackendStatus) -> dict[str, float | str]:
+        """Animate progress while a generation runs (foreground or background)."""
+        if self._generation_started is None:
+            return {}
+        now = monotonic()
+        if status.state == BackendState.GENERATING and status.chunk_count > 0:
+            progress, message = self._compute_live_progress(
+                status.chunk_index,
+                status.chunk_count,
+                status.progress,
+                status.message,
+                now,
+            )
+            fields: dict[str, float | str] = {
+                "progress": progress,
+                "generation_progress": progress,
+            }
+            if message is not None:
+                fields["message"] = message
+                fields["generation_message"] = message
+            return fields
+        if (
+            status.generating
+            and status.state in (BackendState.PLAYING, BackendState.PAUSED)
+            and status.generation_chunk_count > 0
+        ):
+            progress, message = self._compute_live_progress(
+                status.generation_chunk_index,
+                status.generation_chunk_count,
+                status.generation_progress,
+                status.generation_message,
+                now,
+            )
+            fields = {"generation_progress": progress}
+            if message is not None:
+                fields["generation_message"] = message
+            return fields
+        return {}
+
+    def start_session(
+        self, request: SessionRequest, *, keep_playing: bool = True
+    ) -> BackendStatus:
         self._ensure_open()
         device = choose_device(request.device_preference)
         safe_request = request.model_copy(update={"style_tags": map_style_tags(request.style_tags)})
@@ -165,25 +219,49 @@ class SessionManager:
         duration_seconds, chunk_durations = self._resolve_timing(request, device)
         settings = request.generation or self.generation_defaults
         task = GenerationTask(task_id=str(uuid4()), session_id=plan.session_id)
-        status = BackendStatus(
-            state=BackendState.GENERATING,
-            message="generating",
-            active_session_id=plan.session_id,
-            progress=0.0,
-            active_task_id=task.task_id,
-            backend=self.model.name,
-            device=device.backend,
-            playback=self._playback_mode(),
-            recent_sessions=self._recent_session_labels(),
-            chunk_index=0,
-            chunk_count=len(chunk_durations),
-        )
+        recent_sessions = self._recent_session_labels()
         with self._playback_lock:
             with self._lock:
                 self._ensure_open_locked()
-                self.playback.stop()
+                preserve_playback = keep_playing and self._has_active_playback_locked()
                 self._cancel_active_task_locked()
+                self._queued_session = None
+                self._generation_task_id = task.task_id
                 self._tasks[task.task_id] = task
+                if preserve_playback:
+                    status = self._status.model_copy(
+                        update={
+                            "active_task_id": task.task_id,
+                            "generating": True,
+                            "generation_progress": 0.0,
+                            "generation_message": "generating",
+                            "generation_chunk_index": 0,
+                            "generation_chunk_count": len(chunk_durations),
+                            "generation_error": None,
+                            "queued_session_id": None,
+                            "queued_preset": None,
+                        }
+                    )
+                else:
+                    self.playback.stop()
+                    status = BackendStatus(
+                        state=BackendState.GENERATING,
+                        message="generating",
+                        active_session_id=plan.session_id,
+                        progress=0.0,
+                        active_task_id=task.task_id,
+                        backend=self.model.name,
+                        device=device.backend,
+                        playback=self._playback_mode(),
+                        recent_sessions=recent_sessions,
+                        chunk_index=0,
+                        chunk_count=len(chunk_durations),
+                        generating=True,
+                        generation_progress=0.0,
+                        generation_message="generating",
+                        generation_chunk_index=0,
+                        generation_chunk_count=len(chunk_durations),
+                    )
                 self._status = status
                 future = self._executor.submit(
                     self._run_generation_task,
@@ -200,7 +278,7 @@ class SessionManager:
                     self._futures.add(future)
                 self._active_future = future
         future.add_done_callback(self._forget_future)
-        return status
+        return status.model_copy(update=self._playback_status_fields())
 
     def wait_for_active_task(self, timeout: float = 5.0) -> BackendStatus:
         with self._lock:
@@ -329,7 +407,6 @@ class SessionManager:
         with self._playback_lock:
             with self._lock:
                 self._ensure_open_locked()
-                self._cancel_active_task_locked()
                 self.playback.stop()
                 self.playback.load(result)
                 playback_mode = self._playback_mode()
@@ -339,15 +416,13 @@ class SessionManager:
                     message = f"loaded {record.preset}; playback fallback"
                 else:
                     message = f"playing saved · {record.preset}"
-                self._generation_started = None
-                self._chunk_started = None
-                self._chunk_seconds = None
+                bg_fields = self._background_status_fields_locked()
                 self._status = BackendStatus(
                     state=BackendState.PLAYING,
                     message=message,
                     active_session_id=record.session_id,
                     progress=1.0,
-                    active_task_id=None,
+                    active_task_id=self._generation_task_id,
                     output_path=str(audio_path),
                     recent_sessions=recent_sessions,
                     chunk_index=1,
@@ -355,8 +430,105 @@ class SessionManager:
                     backend=self.model.name,
                     device=self._status.device,
                     playback=playback_mode,
+                    **bg_fields,
                 )
                 return self._status.model_copy(update=self._playback_status_fields())
+
+    def play_next(self) -> BackendStatus:
+        self._ensure_open()
+        status = self._promote_queued_session()
+        if status is None:
+            raise ValueError("no queued session ready")
+        return status
+
+    def _promote_queued_session(self) -> BackendStatus | None:
+        recent_sessions = self._recent_session_labels()
+        with self._playback_lock:
+            with self._lock:
+                self._ensure_open_locked()
+                if self._queued_session is None:
+                    return None
+                queued = self._queued_session
+                self._queued_session = None
+                self.playback.stop()
+                self.playback.load(queued.result)
+                playback_mode = self._playback_mode()
+                if playback_mode == "disabled":
+                    message = "generated; playback disabled"
+                elif getattr(self.playback, "last_error", None):
+                    message = "generated; playback fallback"
+                else:
+                    message = "playing"
+                bg = self._background_status_fields_locked()
+                bg["queued_session_id"] = None
+                bg["queued_preset"] = None
+                if not bg["generating"]:
+                    bg["generation_progress"] = 0.0
+                    bg["generation_message"] = ""
+                    bg["generation_chunk_index"] = 0
+                    bg["generation_chunk_count"] = 0
+                    bg["generation_error"] = None
+                self._status = BackendStatus(
+                    state=BackendState.PLAYING,
+                    message=message,
+                    active_session_id=queued.session_id,
+                    progress=1.0,
+                    active_task_id=self._generation_task_id,
+                    output_path=queued.output_path,
+                    recent_sessions=recent_sessions or list(self._status.recent_sessions),
+                    chunk_index=queued.chunk_count,
+                    chunk_count=queued.chunk_count,
+                    backend=self.model.name,
+                    device=queued.device_backend,
+                    playback=playback_mode,
+                    **bg,
+                )
+                return self._status.model_copy(update=self._playback_status_fields())
+
+    def cancel_generation(self) -> BackendStatus:
+        self._ensure_open()
+        recent_sessions = self._recent_session_labels()
+        with self._lock:
+            self._ensure_open_locked()
+            was_generating = (
+                self._generation_task_id is not None
+                or self._status.state == BackendState.GENERATING
+                or self._status.generating
+            )
+            self._cancel_active_task_locked()
+            self._queued_session = None
+            if self._has_active_playback_locked():
+                self._status = self._status.model_copy(
+                    update={
+                        "active_task_id": None,
+                        "generating": False,
+                        "generation_progress": 0.0,
+                        "generation_message": "",
+                        "generation_chunk_index": 0,
+                        "generation_chunk_count": 0,
+                        "generation_error": None,
+                        "queued_session_id": None,
+                        "queued_preset": None,
+                    }
+                )
+            elif was_generating:
+                self._status = BackendStatus(
+                    state=BackendState.IDLE,
+                    message="stopped",
+                    backend=self.model.name,
+                    playback=self._playback_mode(),
+                    recent_sessions=recent_sessions,
+                )
+            else:
+                self._status = self._status.model_copy(
+                    update={
+                        "queued_session_id": None,
+                        "queued_preset": None,
+                        "generation_message": "",
+                        "generation_error": None,
+                    }
+                )
+            return self._status.model_copy(update=self._playback_status_fields())
 
     def export_current(self, directory: str) -> ExportResponse:
         with self._playback_lock:
@@ -384,8 +556,7 @@ class SessionManager:
             with self._lock:
                 self._ensure_open_locked()
                 self._cancel_active_task_locked()
-                if self._active_future is not None:
-                    self._active_future.cancel()
+                self._queued_session = None
                 self.playback.stop()
                 self._status = BackendStatus(
                     state=BackendState.IDLE,
@@ -402,10 +573,13 @@ class SessionManager:
                 return
             self._closed = True
             active_future = self._active_future
-            if self._status.active_task_id is not None:
-                active_task = self._tasks.get(self._status.active_task_id)
+            self._queued_session = None
+            task_id = self._generation_task_id or self._status.active_task_id
+            if task_id is not None:
+                active_task = self._tasks.get(task_id)
                 if active_task is not None:
                     active_task.cancel_event.set()
+            self._generation_task_id = None
             self._status = BackendStatus(
                 state=BackendState.IDLE,
                 message="closed",
@@ -691,22 +865,46 @@ class SessionManager:
                 )
             except OSError:
                 pass
-        if report.scores.pq is not None and self._is_active_task(task):
+        if report.scores.pq is not None and not self._closed:
             with self._lock:
                 current_state = self._status.state
+                active_id = self._status.active_session_id
+                queued_id = self._status.queued_session_id
                 chunk_index = self._status.chunk_index
                 chunk_count = self._status.chunk_count
-            if current_state in (BackendState.PLAYING, BackendState.PAUSED):
+            if active_id in (task.session_id, plan.session_id) and current_state in (
+                BackendState.PLAYING,
+                BackendState.PAUSED,
+            ):
                 prefix = "paused" if current_state == BackendState.PAUSED else "playing"
-                self._update_task_status(
-                    task,
-                    state=current_state,
-                    message=f"{prefix} · quality PQ {report.scores.pq:.1f}",
-                    progress=task.progress,
-                    device_backend=device_backend,
-                    chunk_index=chunk_index,
-                    chunk_count=chunk_count,
-                )
+                with self._lock:
+                    if not self._closed and self._status.active_session_id in (
+                        task.session_id,
+                        plan.session_id,
+                    ):
+                        self._status_message_at = monotonic()
+                        self._status = self._status.model_copy(
+                            update={
+                                "message": f"{prefix} · quality PQ {report.scores.pq:.1f}",
+                                "chunk_index": chunk_index,
+                                "chunk_count": chunk_count,
+                            }
+                        )
+            elif queued_id in (task.session_id, plan.session_id):
+                with self._lock:
+                    if not self._closed and self._status.queued_session_id in (
+                        task.session_id,
+                        plan.session_id,
+                    ):
+                        self._status_message_at = monotonic()
+                        self._status = self._status.model_copy(
+                            update={
+                                "generation_message": (
+                                    f"up next: {plan.preset} · "
+                                    f"PQ {report.scores.pq:.1f} (n to play)"
+                                )
+                            }
+                        )
 
     def _update_task_status(
         self,
@@ -732,13 +930,49 @@ class SessionManager:
                 self._generation_started = None
                 self._chunk_started = None
                 self._chunk_seconds = None
+                self._generation_task_id = None
             self._status_message_at = monotonic()
+            if self._has_active_playback_locked():
+                if state == BackendState.GENERATING:
+                    updates: dict[str, object] = {
+                        "active_task_id": task.task_id,
+                        "generating": True,
+                        "generation_progress": progress,
+                        "generation_message": message,
+                        "generation_chunk_index": chunk_index,
+                        "generation_chunk_count": chunk_count,
+                        "generation_error": error,
+                    }
+                elif state == BackendState.ERROR:
+                    err_text = error or message
+                    updates = {
+                        "active_task_id": None,
+                        "generating": False,
+                        "generation_progress": 0.0,
+                        "generation_message": f"next failed: {err_text}",
+                        "generation_chunk_index": 0,
+                        "generation_chunk_count": 0,
+                        "generation_error": err_text,
+                    }
+                else:
+                    updates = {
+                        "active_task_id": None,
+                        "generating": False,
+                        "generation_progress": 0.0,
+                        "generation_message": "",
+                        "generation_chunk_index": 0,
+                        "generation_chunk_count": 0,
+                        "generation_error": None,
+                    }
+                self._status = self._status.model_copy(update=updates)
+                return
+
             self._status = BackendStatus(
                 state=task.state,
                 message=task.message,
                 active_session_id=task.session_id,
                 progress=task.progress,
-                active_task_id=task.task_id,
+                active_task_id=task.task_id if state == BackendState.GENERATING else None,
                 output_path=task.output_path,
                 error=task.error,
                 recent_sessions=list(self._status.recent_sessions),
@@ -747,6 +981,12 @@ class SessionManager:
                 backend=self.model.name,
                 device=device_backend,
                 playback=self._playback_mode(),
+                generating=(state == BackendState.GENERATING),
+                generation_progress=(progress if state == BackendState.GENERATING else 0.0),
+                generation_message=(message if state == BackendState.GENERATING else ""),
+                generation_chunk_index=chunk_index,
+                generation_chunk_count=chunk_count,
+                generation_error=(error if state == BackendState.ERROR else None),
             )
 
     def _resolve_timing(self, request: SessionRequest, device) -> tuple[int, list[int]]:
@@ -1116,11 +1356,49 @@ class SessionManager:
                 with self._lock:
                     if not self._is_active_task_locked(task):
                         should_drop = True
+                    elif self._has_active_playback_locked():
+                        self._queued_session = _QueuedSession(
+                            session_id=plan.session_id,
+                            preset=plan.preset,
+                            result=result,
+                            output_path=output_path,
+                            chunk_count=chunk_count,
+                            device_backend=device_backend,
+                            task_id=task.task_id,
+                        )
+                        self._generation_started = None
+                        self._chunk_started = None
+                        self._chunk_seconds = None
+                        self._generation_task_id = None
+                        self._status_message_at = monotonic()
+                        self._status = self._status.model_copy(
+                            update={
+                                "active_task_id": None,
+                                "recent_sessions": list(
+                                    recent_sessions
+                                    if recent_sessions is not None
+                                    else self._status.recent_sessions
+                                ),
+                                "generating": False,
+                                "generation_progress": 1.0,
+                                "generation_message": f"up next: {plan.preset} (n to play)",
+                                "generation_chunk_index": chunk_count,
+                                "generation_chunk_count": chunk_count,
+                                "generation_error": None,
+                                "queued_session_id": plan.session_id,
+                                "queued_preset": plan.preset,
+                            }
+                        )
                     else:
                         self.playback.load(result)
                         if not self._is_active_task_locked(task):
                             should_drop = True
                         else:
+                            self._queued_session = None
+                            self._generation_started = None
+                            self._chunk_started = None
+                            self._chunk_seconds = None
+                            self._generation_task_id = None
                             task.output_path = output_path
                             playback_mode = self._playback_mode()
                             if playback_mode == "disabled":
@@ -1129,11 +1407,8 @@ class SessionManager:
                                 message = "generated; playback fallback"
                             else:
                                 message = "playing"
-                            if not self._is_active_task_locked(task):
-                                should_drop = True
-                            else:
-                                task.update(BackendState.PLAYING, message, 1.0)
-                                self._status = BackendStatus(
+                            task.update(BackendState.PLAYING, message, 1.0)
+                            self._status = BackendStatus(
                                     state=task.state,
                                     message=task.message,
                                     active_session_id=task.session_id,
@@ -1184,7 +1459,9 @@ class SessionManager:
             return None
         try:
             with self._lock:
-                chunk_count = max(1, self._status.chunk_count)
+                chunk_count = max(
+                    1, self._status.generation_chunk_count or self._status.chunk_count
+                )
             self._update_task_status(
                 task,
                 state=BackendState.GENERATING,
@@ -1259,7 +1536,25 @@ class SessionManager:
             return self._is_active_task_locked(task)
 
     def _is_active_task_locked(self, task: GenerationTask) -> bool:
-        return not self._closed and self._status.active_task_id == task.task_id
+        return not self._closed and self._generation_task_id == task.task_id
+
+    def _has_active_playback_locked(self) -> bool:
+        return (
+            self._status.state in (BackendState.PLAYING, BackendState.PAUSED)
+            and self.playback.current is not None
+        )
+
+    def _background_status_fields_locked(self) -> dict[str, object]:
+        return {
+            "generating": self._status.generating,
+            "generation_progress": self._status.generation_progress,
+            "generation_message": self._status.generation_message,
+            "generation_chunk_index": self._status.generation_chunk_index,
+            "generation_chunk_count": self._status.generation_chunk_count,
+            "generation_error": self._status.generation_error,
+            "queued_session_id": self._status.queued_session_id,
+            "queued_preset": self._status.queued_preset,
+        }
 
     def _forget_future(self, future: Future[None]) -> None:
         with self._futures_lock:
@@ -1415,11 +1710,15 @@ class SessionManager:
     def _cancel_active_task_locked(self) -> None:
         if self._active_future is not None:
             self._active_future.cancel()
-        if self._status.active_task_id is None:
-            return
-        active_task = self._tasks.get(self._status.active_task_id)
-        if active_task is not None:
-            active_task.cancel_event.set()
+        task_id = self._generation_task_id or self._status.active_task_id
+        if task_id is not None:
+            active_task = self._tasks.get(task_id)
+            if active_task is not None:
+                active_task.cancel_event.set()
+        self._generation_task_id = None
+        self._generation_started = None
+        self._chunk_started = None
+        self._chunk_seconds = None
 
     def _playback_mode(self) -> str:
         return str(getattr(self.playback, "mode", "custom"))

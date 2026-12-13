@@ -559,7 +559,7 @@ def test_tui_registers_main_and_help_bindings():
         "i", "v", "escape", "1", "p", "2", "3", "4", "5", "6", "7", "8", "9",
         "t", "s", "space", "x", "r", "q", "h",
         "left_square_bracket", "right_square_bracket", "comma", "full_stop", "0", "e", "y",
-        "l", "f", "o",
+        "n", "l", "f", "o",
     }
 
 

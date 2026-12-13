@@ -237,14 +237,21 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
         let message = match command {
             Command::Start(payload) => match api.start(&payload) {
                 Ok(status) => {
+                    let bg = status.is_background_generating();
                     let _ = tx.send(InMsg::Status(Ok(status)));
                     InMsg::Toast(
-                        "session started — planning prompt…".to_string(),
+                        if bg {
+                            "generating next track in background…".to_string()
+                        } else {
+                            "session started — planning prompt…".to_string()
+                        },
                         ToastKind::Info,
                     )
                 }
                 Err(err) => InMsg::Toast(format!("start failed: {err}"), ToastKind::Err),
             },
+            Command::PlayNext => run_status(api.play_next()),
+            Command::CancelGeneration => run_status(api.cancel_generation()),
             Command::Pause => run_status(api.pause()),
             Command::Resume => run_status(api.resume()),
             Command::Stop => run_status(api.stop()),
@@ -335,6 +342,18 @@ fn run(
                     app.apply_status(status);
                     if app.took_playback_transition() {
                         let _ = cmd_tx.send(Command::RefreshHistory);
+                    }
+                    if app.took_queue_transition() {
+                        let _ = cmd_tx.send(Command::RefreshHistory);
+                        let preset = app
+                            .status
+                            .queued_preset
+                            .clone()
+                            .unwrap_or_else(|| "track".to_string());
+                        app.toast(
+                            format!("up next ready: {preset} (press n to play)"),
+                            ToastKind::Ok,
+                        );
                     }
                 }
                 InMsg::Status(Err(err)) => app.status_err(err),

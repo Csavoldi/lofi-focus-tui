@@ -621,7 +621,7 @@ def test_starting_new_session_stops_existing_playback():
     assert first_status.state == BackendState.PLAYING
     assert manager.playback.current is not None
 
-    second_status = manager.start_session(make_request())
+    second_status = manager.start_session(make_request(), keep_playing=False)
 
     assert second_status.state == BackendState.GENERATING
     assert manager.playback.current is None
@@ -1994,5 +1994,154 @@ def test_live_generation_fields_clamps_finalizing_and_preserves_stage(monkeypatc
         )
         active_fields = manager._live_generation_fields_locked(active_chunk_status)
         assert active_fields["message"] == "generating chunk 3/3, 483s elapsed"
+    finally:
+        manager.shutdown()
+
+
+def test_start_session_while_playing_keeps_current_audio_and_queues_next(tmp_path):
+    model = FirstQuickSecondBlockingModel()
+    store = HistoryStore(tmp_path / "history.jsonl")
+    output = OutputManager(tmp_path / "outputs")
+    manager = SessionManager(
+        model=model,
+        output_manager=output,
+        history_store=store,
+        render_seconds_limit=1,
+    )
+    try:
+        manager.start_session(make_request())
+        first_status = manager.wait_for_active_task(timeout=2.0)
+        assert first_status.state == BackendState.PLAYING
+        first_audio = manager.playback.current
+
+        bg_status = manager.start_session(make_request().model_copy(update={"preset": "neo_soul"}))
+        assert bg_status.state == BackendState.PLAYING
+        assert bg_status.active_session_id == first_status.active_session_id
+        assert bg_status.generating is True
+        assert manager.playback.current is first_audio
+
+        model.release_second.set()
+        queued_status = manager.wait_for_active_task(timeout=2.0)
+        assert queued_status.state == BackendState.PLAYING
+        assert queued_status.active_session_id == first_status.active_session_id
+        assert queued_status.generating is False
+        assert queued_status.queued_session_id is not None
+        assert queued_status.queued_session_id != first_status.active_session_id
+        assert queued_status.queued_preset == "neo_soul"
+        assert manager.playback.current is first_audio
+        assert len(store.list(limit=5)) == 2
+
+        next_status = manager.play_next()
+        assert next_status.state == BackendState.PLAYING
+        assert next_status.active_session_id == queued_status.queued_session_id
+        assert next_status.queued_session_id is None
+        assert manager.playback.current is not first_audio
+    finally:
+        manager.shutdown()
+
+
+def test_queued_session_auto_advances_when_current_track_finishes():
+    from lofi_focus_tui.audio.playback import PlaybackManager
+    from lofi_focus_tui.audio.player import NullPlayer
+
+    model = FirstQuickSecondBlockingModel()
+    playback = PlaybackManager(player=NullPlayer())
+    manager = SessionManager(model=model, playback=playback, render_seconds_limit=1)
+    try:
+        manager.start_session(make_request())
+        first_status = manager.wait_for_active_task(timeout=2.0)
+        manager.start_session(make_request().model_copy(update={"preset": "jazz_vinyl"}))
+        model.release_second.set()
+        queued_status = manager.wait_for_active_task(timeout=2.0)
+        assert queued_status.queued_session_id is not None
+
+        playback.player.seek(100.0)
+        playback.player.stop()
+        advanced = manager.health()
+        assert advanced.state == BackendState.PLAYING
+        assert advanced.active_session_id == queued_status.queued_session_id
+        assert advanced.active_session_id != first_status.active_session_id
+        assert advanced.queued_session_id is None
+    finally:
+        manager.shutdown()
+
+
+def test_cancel_generation_stops_background_task_without_stopping_playback():
+    model = FirstQuickSecondBlockingModel()
+    manager = SessionManager(model=model, render_seconds_limit=1)
+    try:
+        manager.start_session(make_request())
+        first = manager.wait_for_active_task(timeout=2.0)
+        first_audio = manager.playback.current
+
+        bg = manager.start_session(make_request().model_copy(update={"preset": "neo_soul"}))
+        assert bg.generating is True
+
+        cancelled = manager.cancel_generation()
+        model.release_second.set()
+        assert cancelled.state == BackendState.PLAYING
+        assert cancelled.active_session_id == first.active_session_id
+        assert cancelled.generating is False
+        assert cancelled.queued_session_id is None
+        assert manager.playback.current is first_audio
+    finally:
+        manager.shutdown()
+
+
+def test_play_history_preserves_inflight_background_generation(tmp_path):
+    model = FirstQuickSecondBlockingModel()
+    store = HistoryStore(tmp_path / "history.jsonl")
+    output = OutputManager(tmp_path / "outputs")
+    manager = SessionManager(
+        model=model,
+        output_manager=output,
+        history_store=store,
+        render_seconds_limit=1,
+    )
+    try:
+        manager.start_session(make_request())
+        first = manager.wait_for_active_task(timeout=2.0)
+
+        bg = manager.start_session(make_request().model_copy(update={"preset": "neo_soul"}))
+        assert bg.generating is True
+
+        replayed = manager.play_history(first.active_session_id)
+        assert replayed.state == BackendState.PLAYING
+        assert replayed.generating is True
+        assert replayed.active_task_id == bg.active_task_id
+
+        model.release_second.set()
+        done = manager.wait_for_active_task(timeout=2.0)
+        assert done.generating is False
+        assert done.queued_preset == "neo_soul"
+    finally:
+        manager.shutdown()
+
+
+def test_background_generation_error_does_not_interrupt_playback():
+    class FailOnSecondModel(MockModelAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def generate(self, blueprint, duration_seconds, settings=None):
+            self.calls += 1
+            if self.calls >= 2:
+                raise RuntimeError("boom on next")
+            return super().generate(blueprint, duration_seconds, settings=settings)
+
+    manager = SessionManager(model=FailOnSecondModel(), render_seconds_limit=1)
+    try:
+        manager.start_session(make_request())
+        first = manager.wait_for_active_task(timeout=2.0)
+        first_audio = manager.playback.current
+
+        manager.start_session(make_request().model_copy(update={"preset": "neo_soul"}))
+        after = manager.wait_for_active_task(timeout=2.0)
+        assert after.state == BackendState.PLAYING
+        assert after.active_session_id == first.active_session_id
+        assert after.generating is False
+        assert "boom on next" in (after.generation_error or "")
+        assert manager.playback.current is first_audio
     finally:
         manager.shutdown()

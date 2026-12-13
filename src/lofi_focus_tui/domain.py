@@ -243,3 +243,11 @@ class BackendStatus(BaseModel):
     position_seconds: float = Field(default=0.0, ge=0.0)
     duration_seconds: float = Field(default=0.0, ge=0.0)
     loop: bool = False
+    generating: bool = False
+    generation_progress: float = Field(default=0.0, ge=0.0, le=1.0)
+    generation_message: str = ""
+    generation_chunk_index: int = Field(default=0, ge=0)
+    generation_chunk_count: int = Field(default=0, ge=0)
+    generation_error: str | None = None
+    queued_session_id: str | None = None
+    queued_preset: str | None = None

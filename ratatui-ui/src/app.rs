@@ -84,6 +84,8 @@ pub struct Toast {
 #[derive(Debug, Clone)]
 pub enum Command {
     Start(Value),
+    PlayNext,
+    CancelGeneration,
     Pause,
     Resume,
     Stop,
@@ -138,6 +140,8 @@ pub enum ClickTarget {
     ModalBody,
     ModalHistoryRow(usize),
     ModalRerunDuration(i32),
+    PlayNext,
+    CancelGeneration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +190,7 @@ pub struct App {
     pub hit_map: Vec<HitRegion>,
     pub hover: Option<ClickTarget>,
     last_state: String,
+    last_queued_id: Option<String>,
 }
 
 impl App {
@@ -230,6 +235,7 @@ impl App {
             hit_map: Vec::new(),
             hover: None,
             last_state: String::new(),
+            last_queued_id: None,
         }
     }
 
@@ -571,6 +577,18 @@ impl App {
             KeyCode::Char(',') => self.send(tx, Command::Seek(-10.0)),
             KeyCode::Char('.') => self.send(tx, Command::Seek(10.0)),
             KeyCode::Char('0') => self.send(tx, Command::Restart),
+            KeyCode::Char('n') => {
+                if self.status.queued_session_id.is_some() {
+                    self.send(tx, Command::PlayNext);
+                } else {
+                    self.toast("no queued track ready yet", ToastKind::Info);
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.status.is_background_generating() || self.status.queued_session_id.is_some() {
+                    self.send(tx, Command::CancelGeneration);
+                }
+            }
             KeyCode::Char('l') => self.send(tx, Command::ToggleLoop),
             KeyCode::Char('f') => self.send(tx, Command::ToggleFavorite),
             KeyCode::Char('e') => {
@@ -746,6 +764,8 @@ impl App {
                         ClickTarget::KeyAction(ch) => {
                             self.on_key(KeyEvent::from(KeyCode::Char(ch)), tx);
                         }
+                        ClickTarget::PlayNext => self.send(tx, Command::PlayNext),
+                        ClickTarget::CancelGeneration => self.send(tx, Command::CancelGeneration),
                         ClickTarget::ModalBackdrop
                         | ClickTarget::ModalBody
                         | ClickTarget::ModalHistoryRow(_)
@@ -1004,6 +1024,14 @@ impl App {
         let state = self.status.state.clone();
         let entered = state == "playing" && self.last_state != "playing";
         self.last_state = state;
+        entered
+    }
+
+    /// True once when a newly generated background session lands in `queued_session_id`.
+    pub fn took_queue_transition(&mut self) -> bool {
+        let current = self.status.queued_session_id.clone();
+        let entered = current.is_some() && current != self.last_queued_id;
+        self.last_queued_id = current;
         entered
     }
 }
@@ -1398,5 +1426,38 @@ mod tests {
         assert_eq!(app.modal, Modal::Guide { scroll: 3 });
         app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), 0, 0), &tx);
         assert_eq!(app.modal, Modal::None);
+    }
+
+    #[test]
+    fn key_and_mouse_handle_background_queue_play_next_and_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.status.duration_seconds = 120.0;
+        app.status.position_seconds = 10.0;
+        app.status.generating = true;
+        app.status.generation_progress = 0.4;
+        app.status.generation_message = "generating chunk 1/2".to_string();
+        assert!(app.status.is_background_generating());
+        assert!(!app.status.is_generating());
+
+        render_for_test(&mut app);
+        let (cx, cy) = region_center(&app, ClickTarget::CancelGeneration);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), cx, cy), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Command::CancelGeneration));
+
+        app.status.generating = false;
+        app.status.queued_session_id = Some("next-123".to_string());
+        app.status.queued_preset = Some("neo_soul".to_string());
+        assert!(app.took_queue_transition());
+        assert!(!app.took_queue_transition());
+
+        render_for_test(&mut app);
+        let (nx, ny) = region_center(&app, ClickTarget::PlayNext);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), nx, ny), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Command::PlayNext));
+
+        app.on_key(key(KeyCode::Char('n')), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Command::PlayNext));
     }
 }

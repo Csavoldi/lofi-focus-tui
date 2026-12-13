@@ -25,6 +25,14 @@ pub struct Status {
     pub duration_seconds: f64,
     #[serde(rename = "loop")]
     pub loop_enabled: bool,
+    pub generating: bool,
+    pub generation_progress: f64,
+    pub generation_message: String,
+    pub generation_chunk_index: u32,
+    pub generation_chunk_count: u32,
+    pub generation_error: Option<String>,
+    pub queued_session_id: Option<String>,
+    pub queued_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -48,6 +56,10 @@ impl Status {
 
     pub fn is_generating(&self) -> bool {
         self.state == "planning" || self.state == "generating"
+    }
+
+    pub fn is_background_generating(&self) -> bool {
+        self.generating && !self.is_generating()
     }
 }
 
@@ -221,6 +233,14 @@ impl Api {
 
     pub fn start(&self, payload: &Value) -> Result<Status, String> {
         Self::parse(self.post_value("/session/start", payload)?, "status")
+    }
+
+    pub fn play_next(&self) -> Result<Status, String> {
+        self.simple("/session/next")
+    }
+
+    pub fn cancel_generation(&self) -> Result<Status, String> {
+        self.simple("/generation/cancel")
     }
 
     fn simple(&self, path: &str) -> Result<Status, String> {

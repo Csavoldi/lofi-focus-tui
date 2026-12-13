@@ -31,12 +31,13 @@ const KEYBAR_SETUP: [(&str, &str); 11] = [
     ("5", "vibe"),
 ];
 
-const KEYBAR_PLAYBACK: [(&str, &str); 13] = [
+const KEYBAR_PLAYBACK: [(&str, &str); 14] = [
     ("w", "viz"),
     ("t", "theme"),
     ("[ ]", "volume"),
     (", .", "seek"),
     ("0", "restart"),
+    ("n", "next"),
     ("l", "loop"),
     ("f", "star"),
     ("e", "export"),
@@ -127,6 +128,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(left, area);
 
     let generating = app.status.is_generating();
+    let bg_generating = app.status.is_background_generating();
     let dot = if app.daemon_down {
         palette.error
     } else {
@@ -136,7 +138,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         format!("{} ", app.status.backend),
         Style::new().fg(palette.desc),
     )];
-    if generating || app.busy {
+    if generating || bg_generating || app.busy {
         right_spans.push(Span::styled(
             format!("{} ", SPINNER[(app.now() * 10.0) as usize % SPINNER.len()]),
             Style::new().fg(palette.info),
@@ -147,6 +149,17 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         app.status.state.clone(),
         Style::new().fg(dot).add_modifier(Modifier::BOLD),
     ));
+    if bg_generating {
+        right_spans.push(Span::styled(
+            " +next",
+            Style::new().fg(palette.info),
+        ));
+    } else if app.status.queued_preset.is_some() {
+        right_spans.push(Span::styled(
+            " +queued",
+            Style::new().fg(palette.ok),
+        ));
+    }
     let right =
         Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
     frame.render_widget(right, area);
@@ -209,9 +222,102 @@ fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
         push_hit(&mut app.hit_map, viz_rect, ClickTarget::Visualizer);
     }
 
+    render_message_or_queue_row(frame, app, rows[4]);
+}
+
+fn render_message_or_queue_row(frame: &mut Frame, app: &mut App, area: Rect) {
+    let palette = app.palette;
+    let width = area.width as usize;
+
+    if app.status.is_background_generating() {
+        let spinner = SPINNER[(app.now() * 10.0) as usize % SPINNER.len()];
+        let pct = (app.status.generation_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let bar_cells = 8usize;
+        let filled = ((app.status.generation_progress.clamp(0.0, 1.0) * bar_cells as f64).round()
+            as usize)
+            .min(bar_cells);
+        let cancel_text = " [cancel]";
+        let bar_suffix = format!("  {}{}{:>3}%", "█".repeat(filled), "░".repeat(bar_cells - filled), pct);
+        let fixed_w = 2 + 6 + bar_suffix.chars().count() + cancel_text.chars().count();
+        let msg_budget = width.saturating_sub(fixed_w).max(6);
+        let raw_msg = if app.status.generation_message.is_empty() {
+            "generating"
+        } else {
+            app.status.generation_message.as_str()
+        };
+        let msg = truncate(raw_msg, msg_budget);
+
+        let prefix_len = 2 + 6 + msg.chars().count() + bar_suffix.chars().count();
+        let cancel_rect = area.intersection(Rect {
+            x: area.x + prefix_len as u16 + 1,
+            y: area.y,
+            width: 8,
+            height: 1,
+        });
+        push_hit(&mut app.hit_map, cancel_rect, ClickTarget::CancelGeneration);
+
+        let line = Line::from(vec![
+            Span::styled(format!("{spinner} "), Style::new().fg(palette.info)),
+            Span::styled("next: ", Style::new().fg(palette.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(msg, Style::new().fg(palette.value)),
+            Span::styled(
+                format!("  {}", "█".repeat(filled)),
+                Style::new().fg(palette.accent),
+            ),
+            Span::styled(
+                "░".repeat(bar_cells - filled),
+                Style::new().fg(palette.desc),
+            ),
+            Span::styled(format!(" {:>3}%", pct), Style::new().fg(palette.desc)),
+            Span::styled(
+                cancel_text.to_string(),
+                Style::new().fg(if app.hover == Some(ClickTarget::CancelGeneration) {
+                    palette.error
+                } else {
+                    palette.label
+                }),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(truncate_line(line, width)), area);
+        return;
+    }
+
+    if let Some(preset) = app.status.queued_preset.as_deref() {
+        push_hit(&mut app.hit_map, area, ClickTarget::PlayNext);
+        let action_color = if app.hover == Some(ClickTarget::PlayNext) {
+            palette.value
+        } else {
+            palette.accent
+        };
+        let line = Line::from(vec![
+            Span::styled("✓ ", Style::new().fg(palette.ok)),
+            Span::styled(
+                format!("up next: {preset} — auto-plays next  "),
+                Style::new().fg(palette.value),
+            ),
+            Span::styled(
+                "[n play now]".to_string(),
+                Style::new().fg(action_color).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(truncate_line(line, width)), area);
+        return;
+    }
+
+    if app.status.state != "error" {
+        if let Some(err) = app.status.generation_error.as_deref() {
+            let line = Line::from(Span::styled(
+                truncate(&format!("✕ next failed: {err}"), width),
+                Style::new().fg(palette.error),
+            ));
+            frame.render_widget(Paragraph::new(line), area);
+            return;
+        }
+    }
+
     frame.render_widget(
         Paragraph::new(message_line(app)).wrap(Wrap { trim: false }),
-        rows[4],
+        area,
     );
 }
 

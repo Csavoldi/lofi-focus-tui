@@ -14,12 +14,15 @@ GET  /health             liveness probe
 GET  /status             current ``BackendStatus``
 GET  /options            option catalogs, durations, and themes
 GET  /history?limit=N    recent session records, newest first
-POST /session/start      body: ``SessionRequest`` fields
+GET  /meter              live playback FFT spectrum & oscilloscope trace
+POST /session/start      body: ``SessionRequest`` fields (queues next if playing)
+POST /session/next       promote queued session to immediate playback
 POST /session/pause      pause playback
 POST /session/resume     resume playback
 POST /session/stop       stop the session
 POST /session/restart    restart playback
 POST /session/favorite   toggle favorite on the active session
+POST /generation/cancel  cancel in-flight background generation / clear queue
 POST /playback/volume    body: ``{"delta": float}``
 POST /playback/seek      body: ``{"seconds": float}``
 POST /playback/loop      toggle looping
@@ -201,11 +204,13 @@ class ServeHandler(BaseHTTPRequestHandler):
             url = urlparse(self.path)
             routes = {
                 "/session/start": self._start,
+                "/session/next": self._next,
                 "/session/pause": self._pause,
                 "/session/resume": self._resume,
                 "/session/stop": self._stop,
                 "/session/restart": self._restart,
                 "/session/favorite": self._favorite,
+                "/generation/cancel": self._cancel_generation,
                 "/playback/volume": self._volume,
                 "/playback/seek": self._seek,
                 "/playback/loop": self._toggle_loop,
@@ -228,6 +233,16 @@ class ServeHandler(BaseHTTPRequestHandler):
     def _start(self) -> None:
         request = SessionRequest.model_validate(self._body())
         self._status_response(self.manager.start_session(request))
+
+    def _next(self) -> None:
+        try:
+            status = self.manager.play_next()
+        except ValueError as exc:
+            raise ServeError(str(exc), 409)
+        self._status_response(status)
+
+    def _cancel_generation(self) -> None:
+        self._status_response(self.manager.cancel_generation())
 
     def _pause(self) -> None:
         self._status_response(self.manager.pause_session())
