@@ -21,6 +21,12 @@ class GenerationConfig(BaseModel):
     batch_size: int = Field(default=1, ge=1, le=8)
     chunk_seconds: int = Field(default=600, ge=10, le=600)
     checkpoint_path: str = ""
+    enable_thinking: bool = True
+    # Optional model override (e.g. base checkpoint); None keeps the server default.
+    model: str | None = None
+    # Server audio transport: "wav32" (float32 WAV, lossless) by default;
+    # "wav" for older servers that reject wav32.
+    audio_request_format: Literal["wav", "wav32"] = "wav32"
 
     def to_settings(self, seed: int = -1) -> GenerationSettings:
         return GenerationSettings(
@@ -29,6 +35,9 @@ class GenerationConfig(BaseModel):
             guidance_scale=self.guidance_scale,
             batch_size=self.batch_size,
             seed=seed,
+            enable_thinking=self.enable_thinking,
+            model=self.model,
+            audio_request_format=self.audio_request_format,
         )
 
 

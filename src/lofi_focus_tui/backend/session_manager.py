@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -17,6 +18,8 @@ from lofi_focus_tui.audio.continuity import (
 from lofi_focus_tui.audio.normalization import crossfade, ensure_stereo, trim_edge_silence
 from lofi_focus_tui.audio.output import OutputManager
 from lofi_focus_tui.audio.playback import PlaybackManager
+from lofi_focus_tui.audio.player import inactive_meter
+from lofi_focus_tui.audio.wav import read_wav_file
 from lofi_focus_tui.backend.tasks import GenerationTask
 from lofi_focus_tui.composition import create_blueprint, create_chunk_blueprint
 from lofi_focus_tui.devices import choose_device
@@ -30,6 +33,13 @@ from lofi_focus_tui.generation.base import GenerationCancelledError, GenerationR
 from lofi_focus_tui.generation.refiner import PromptRefiner, RefinementPolicy
 from lofi_focus_tui.generation.settings import GenerationSettings
 from lofi_focus_tui.history import HistoryStore, SessionRecord
+from lofi_focus_tui.options import (
+    ENERGY_OPTIONS,
+    FOCUS_OPTIONS,
+    PRESET_OPTIONS,
+    TEXTURE_OPTIONS,
+    VIBE_OPTIONS,
+)
 from lofi_focus_tui.presets import expand_preset
 from lofi_focus_tui.prompt_safety import map_style_tags
 from lofi_focus_tui.quality import AudioboxAnalyzer, QualityReport, build_report
@@ -92,6 +102,13 @@ class SessionManager:
 
     def health(self) -> BackendStatus:
         with self._lock:
+            if (
+                self._status.state == BackendState.PLAYING
+                and getattr(self.playback, "finished", False)
+            ):
+                self._status = self._status.model_copy(
+                    update={"state": BackendState.READY, "message": "finished"}
+                )
             status = self._status.model_copy()
             live_fields = self._live_generation_fields_locked(status)
         return status.model_copy(update={**live_fields, **self._playback_status_fields()})
@@ -110,6 +127,14 @@ class SessionManager:
             return {}
         now = monotonic()
         elapsed = now - self._generation_started
+        if status.chunk_index >= status.chunk_count:
+            progress = min(0.99, max(0.95, status.progress))
+            if now - self._status_message_at < 4.0:
+                return {"progress": progress}
+            stage = re.sub(r",\s*\d+s elapsed$", "", status.message).strip()
+            if not stage or stage.startswith(("generated chunk", "generating")):
+                stage = "finalizing audio"
+            return {"progress": progress, "message": f"{stage}, {int(elapsed)}s elapsed"}
         chunk_elapsed = now - self._chunk_started if self._chunk_started is not None else elapsed
         expected = 15.0
         if self._chunk_seconds:
@@ -227,7 +252,110 @@ class SessionManager:
         with self._playback_lock:
             with self._lock:
                 self._ensure_open_locked()
-                self.playback.restart()
+                restarted = self.playback.restart()
+                if restarted and self._status.state == BackendState.READY:
+                    if getattr(self.playback.player, "state", None) != "playing":
+                        self.playback.resume()
+                    self._status = self._status.model_copy(
+                        update={"state": BackendState.PLAYING, "message": "playing"}
+                    )
+                return self._status.model_copy(update=self._playback_status_fields())
+
+    def toggle_loop(self) -> BackendStatus:
+        with self._playback_lock:
+            with self._lock:
+                self._ensure_open_locked()
+                toggle = getattr(self.playback, "toggle_loop", None)
+                if callable(toggle):
+                    toggle()
+                return self._status.model_copy(update=self._playback_status_fields())
+
+    def audio_meter(self, bands: int = 32, wave_points: int = 64) -> dict[str, object]:
+        with self._lock:
+            if self._closed or self._status.state != BackendState.PLAYING:
+                return inactive_meter()
+        clamped_bands = max(8, min(int(bands), 96))
+        clamped_wave = max(16, min(int(wave_points), 128))
+        return self.playback.meter(bands=clamped_bands, wave_points=clamped_wave)
+
+    def toggle_favorite(self, session_id: str | None = None) -> tuple[bool, BackendStatus]:
+        self._ensure_open()
+        if self.history_store is None:
+            raise RuntimeError("history store is not configured")
+        with self._lock:
+            target_id = session_id or self._status.active_session_id
+        if not target_id:
+            raise ValueError("no active session to favorite")
+        with self._history_lock:
+            record = self.history_store.find(target_id)
+            if record is None:
+                raise ValueError(f"Unknown session: {target_id}")
+            new_state = not record.favorite
+            self.history_store.mark_favorite(target_id, favorite=new_state)
+        recent_sessions = self._recent_session_labels()
+        with self._lock:
+            self._status = self._status.model_copy(
+                update={"recent_sessions": recent_sessions}
+            )
+            status = self._status.model_copy()
+        return new_state, status.model_copy(update=self._playback_status_fields())
+
+    def play_history(self, session_id: str) -> BackendStatus:
+        """Load and play a previously generated session directly from disk."""
+        self._ensure_open()
+        record = None
+        if self.history_store is not None:
+            with self._history_lock:
+                record = self.history_store.find(session_id)
+        if record is None:
+            raise ValueError(f"Unknown session: {session_id}")
+        audio_path = Path(record.audio_path).expanduser()
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"saved audio not found: {audio_path}")
+        audio, sample_rate = read_wav_file(audio_path)
+        stereo = ensure_stereo(audio)
+        duration = len(stereo) / sample_rate if sample_rate > 0 else float(record.duration_seconds)
+        result = GenerationResult(
+            audio=stereo,
+            sample_rate=sample_rate,
+            duration_seconds=duration,
+            metadata={
+                "session_id": record.session_id,
+                "output_path": str(audio_path),
+                "source": "history",
+            },
+        )
+        recent_sessions = self._recent_session_labels()
+        with self._playback_lock:
+            with self._lock:
+                self._ensure_open_locked()
+                self._cancel_active_task_locked()
+                self.playback.stop()
+                self.playback.load(result)
+                playback_mode = self._playback_mode()
+                if playback_mode == "disabled":
+                    message = f"loaded {record.preset}; playback disabled"
+                elif getattr(self.playback, "last_error", None):
+                    message = f"loaded {record.preset}; playback fallback"
+                else:
+                    message = f"playing saved · {record.preset}"
+                self._generation_started = None
+                self._chunk_started = None
+                self._chunk_seconds = None
+                self._status = BackendStatus(
+                    state=BackendState.PLAYING,
+                    message=message,
+                    active_session_id=record.session_id,
+                    progress=1.0,
+                    active_task_id=None,
+                    output_path=str(audio_path),
+                    recent_sessions=recent_sessions,
+                    chunk_index=1,
+                    chunk_count=1,
+                    backend=self.model.name,
+                    device=self._status.device,
+                    playback=playback_mode,
+                )
                 return self._status.model_copy(update=self._playback_status_fields())
 
     def export_current(self, directory: str) -> ExportResponse:
@@ -360,9 +488,9 @@ class SessionManager:
                     settings,
                     device_backend,
                 )
-            self._analyze_quality(
-                task, request, plan, result, device_backend, precomputed=final_report
-            )
+                self._analyze_quality(
+                    task, request, plan, result, device_backend, precomputed=final_report
+                )
         except Exception as exc:
             if isinstance(exc, GenerationCancelledError):
                 self._update_task_status(
@@ -411,6 +539,15 @@ class SessionManager:
             return result, None, log
 
         def score(candidate: GenerationResult) -> QualityReport:
+            self._update_task_status(
+                task,
+                state=BackendState.GENERATING,
+                message="scoring audio quality",
+                progress=0.96,
+                device_backend=device_backend,
+                chunk_index=len(chunk_durations),
+                chunk_count=len(chunk_durations),
+            )
             scores = self.quality_analyzer.scores_for(
                 candidate.audio, candidate.sample_rate
             )
@@ -556,17 +693,20 @@ class SessionManager:
                 pass
         if report.scores.pq is not None and self._is_active_task(task):
             with self._lock:
+                current_state = self._status.state
                 chunk_index = self._status.chunk_index
                 chunk_count = self._status.chunk_count
-            self._update_task_status(
-                task,
-                state=BackendState.PLAYING,
-                message=f"playing · quality PQ {report.scores.pq:.1f}",
-                progress=task.progress,
-                device_backend=device_backend,
-                chunk_index=chunk_index,
-                chunk_count=chunk_count,
-            )
+            if current_state in (BackendState.PLAYING, BackendState.PAUSED):
+                prefix = "paused" if current_state == BackendState.PAUSED else "playing"
+                self._update_task_status(
+                    task,
+                    state=current_state,
+                    message=f"{prefix} · quality PQ {report.scores.pq:.1f}",
+                    progress=task.progress,
+                    device_backend=device_backend,
+                    chunk_index=chunk_index,
+                    chunk_count=chunk_count,
+                )
 
     def _update_task_status(
         self,
@@ -1043,6 +1183,17 @@ class SessionManager:
             self._cleanup_output_artifacts(audio_path, metadata_path)
             return None
         try:
+            with self._lock:
+                chunk_count = max(1, self._status.chunk_count)
+            self._update_task_status(
+                task,
+                state=BackendState.GENERATING,
+                message="mastering & saving audio",
+                progress=0.97,
+                device_backend=device_backend,
+                chunk_index=chunk_count,
+                chunk_count=chunk_count,
+            )
             audio_path = Path(output_manager.save_wav(result, directory))
         except Exception:
             self._cleanup_output_artifacts(audio_path, metadata_path)
@@ -1158,6 +1309,98 @@ class SessionManager:
             finally:
                 self._executor.shutdown(wait=False, cancel_futures=True)
 
+    def recent_records(self, limit: int = 9) -> list[SessionRecord]:
+        """Most recent history records, newest first, for rerun selection."""
+        if self.history_store is None:
+            return []
+        with self._history_lock:
+            return self.history_store.list(limit=limit)
+
+    def build_rerun_request(self, session_id: str, duration_minutes: int) -> SessionRequest:
+        """Rebuild a rerunnable request from a history record.
+
+        Parameters come from the session's saved request metadata; anything
+        missing or stale falls back to the history record, then to defaults.
+        Only the duration is overridden so the rerun reproduces the original
+        musical intent at a different length.
+        """
+        record = None
+        if self.history_store is not None:
+            with self._history_lock:
+                record = self.history_store.find(session_id)
+        if record is None:
+            raise ValueError(f"Unknown session: {session_id}")
+
+        saved: dict = {}
+        try:
+            metadata = loads(Path(record.metadata_path).read_text(encoding="utf-8"))
+            if isinstance(metadata, dict) and isinstance(metadata.get("request"), dict):
+                saved = metadata["request"]
+        except (OSError, ValueError):
+            saved = {}
+
+        focus = record.focus if record.focus in FOCUS_OPTIONS else "deep_work"
+        if isinstance(saved.get("focus"), str) and saved["focus"] in FOCUS_OPTIONS:
+            focus = saved["focus"]
+        preset = record.preset if record.preset in PRESET_OPTIONS else "classic_lofi"
+        if isinstance(saved.get("preset"), str) and saved["preset"] in PRESET_OPTIONS:
+            preset = saved["preset"]
+        energy = "steady"
+        if isinstance(saved.get("energy"), str) and saved["energy"] in ENERGY_OPTIONS:
+            energy = saved["energy"]
+
+        style_tags = saved.get("style_tags")
+        if not isinstance(style_tags, list) or not any(
+            isinstance(tag, str) and tag.strip() for tag in style_tags
+        ):
+            style_tags = [tag for tag in record.tags if ":" not in tag]
+        style_tags = [str(tag).strip() for tag in style_tags if str(tag).strip()]
+
+        prompt = saved.get("prompt")
+        prompt = prompt[:512] if isinstance(prompt, str) else ""
+        vocal_mode = saved.get("vocal_mode")
+        if vocal_mode not in ("instrumental", "vocals"):
+            vocal_mode = "instrumental"
+        vibe = "auto"
+        saved_vibe = saved.get("vibe")
+        if isinstance(saved_vibe, str):
+            normalized_vibe = saved_vibe.strip().lower()
+            if normalized_vibe in VIBE_OPTIONS:
+                vibe = normalized_vibe
+
+        texture = None
+        saved_texture = saved.get("texture")
+        if isinstance(saved_texture, str):
+            normalized_texture = saved_texture.strip().lower()
+            if normalized_texture in TEXTURE_OPTIONS:
+                texture = normalized_texture
+
+        keys_choice = _saved_choice(saved.get("keys_choice"))
+        drums_choice = _saved_choice(saved.get("drums_choice"))
+        bass_choice = _saved_choice(saved.get("bass_choice"))
+        if keys_choice is not None and keys_choice not in _variant_pool(preset, "motif"):
+            keys_choice = None
+        if drums_choice is not None and drums_choice not in _variant_pool(preset, "drum_feel"):
+            drums_choice = None
+        if bass_choice is not None and bass_choice not in _variant_pool(preset, "bass_behavior"):
+            bass_choice = None
+
+        return SessionRequest(
+            focus=focus,
+            preset=preset,
+            duration_minutes=duration_minutes,
+            energy=energy,
+            style_tags=style_tags,
+            prompt=prompt,
+            vocal_mode=vocal_mode,
+            avoid_tags=["vocals"] if vocal_mode == "instrumental" else [],
+            vibe=vibe,
+            texture=texture,
+            keys_choice=keys_choice,
+            drums_choice=drums_choice,
+            bass_choice=bass_choice,
+        )
+
     def _recent_session_labels(self) -> list[str]:
         if self.history_store is None:
             return []
@@ -1181,13 +1424,28 @@ class SessionManager:
     def _playback_mode(self) -> str:
         return str(getattr(self.playback, "mode", "custom"))
 
-    def _playback_status_fields(self) -> dict[str, float]:
+    def _playback_status_fields(self) -> dict[str, float | bool]:
         return {
             "volume": float(getattr(self.playback, "volume", 0.8)),
             "position_seconds": float(getattr(self.playback, "position_seconds", 0.0)),
             "duration_seconds": float(getattr(self.playback, "duration_seconds", 0.0)),
+            "loop": bool(getattr(self.playback, "loop", False)),
         }
 
     @staticmethod
     def _output_path(metadata: dict[str, str]) -> str | None:
         return metadata.get("output_path") or metadata.get("path")
+
+
+def _saved_choice(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized or None
+
+
+def _variant_pool(preset: str, field: str) -> set[str]:
+    preset_option = PRESET_OPTIONS.get(preset)
+    if preset_option is None:
+        return set()
+    return {getattr(variant, field) for variant in preset_option.variants}

@@ -1,0 +1,255 @@
+"""Integration tests for the lofi-serve control daemon."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from lofi_focus_tui.audio.output import OutputManager
+from lofi_focus_tui.audio.playback import PlaybackManager
+from lofi_focus_tui.audio.player import NullPlayer
+from lofi_focus_tui.backend.session_manager import SessionManager
+from lofi_focus_tui.generation.mock import MockModelAdapter
+from lofi_focus_tui.history import HistoryStore
+from lofi_focus_tui.serve import create_server
+
+
+@pytest.fixture()
+def daemon(tmp_path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    server = create_server(manager, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    yield f"http://{host}:{port}", manager
+    server.shutdown()
+    thread.join(timeout=5)
+    server.server_close()
+    manager.shutdown()
+
+
+def get(base: str, path: str) -> dict:
+    with urllib.request.urlopen(base + path, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def post(base: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body or {}).encode()
+    request = urllib.request.Request(
+        base + path, data=data, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def wait_state(base: str, states: set[str], timeout: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while time.monotonic() < deadline:
+        last = get(base, "/status")["status"]
+        if last["state"] in states:
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"state never reached {states}; last={last}")
+
+
+def start_payload(**overrides) -> dict:
+    payload = {
+        "focus": "deep_work",
+        "preset": "classic_lofi",
+        "duration_minutes": 5,
+        "energy": "steady",
+        "style_tags": ["lofi", "neo_soul"],
+        "avoid_tags": ["vocals"],
+        "prompt": "",
+        "vocal_mode": "instrumental",
+        "vibe": "auto",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_health_and_idle_status(daemon):
+    base, _ = daemon
+    assert get(base, "/health") == {"ok": True}
+    status = get(base, "/status")["status"]
+    assert status["state"] == "idle"
+    assert status["backend"] == "mock"
+
+
+def test_options_catalog_matches_python_sources(daemon):
+    base, _ = daemon
+    options = get(base, "/options")["options"]
+    assert [item["value"] for item in options["focus"]] == [
+        "deep_work",
+        "reading",
+        "coding",
+        "wind_down",
+    ]
+    assert len(options["preset"]) == 9
+    assert all(item["genre_tags"] and item["tempo_range"] for item in options["preset"])
+    assert [item["value"] for item in options["energy"]] == ["low", "steady", "high"]
+    assert len(options["style"]) == 6
+    assert options["durations"] == [5, 25, 30, 45, 60, 90]
+    assert len(options["themes"]) == 10
+    vibe_values = [item["value"] for item in options["vibe"]]
+    assert vibe_values[0] == "auto"
+    assert len(vibe_values) == 10
+    assert "rainy_melancholy" in vibe_values
+    assert options["default_theme"] == "city_pop"
+    city = next(theme for theme in options["themes"] if theme["name"] == "city_pop")
+    assert city["accent"] == "#d4a25c"
+
+
+def test_session_lifecycle_over_http(daemon):
+    base, _ = daemon
+    started = post(base, "/session/start", start_payload())
+    assert started["ok"] is True
+    status = wait_state(base, {"playing"})
+    session_id = status["active_session_id"]
+    assert session_id
+
+    assert post(base, "/session/pause")["status"]["state"] == "paused"
+    assert post(base, "/session/resume")["status"]["state"] == "playing"
+
+    quieter = post(base, "/playback/volume", {"delta": -0.25})["status"]
+    assert abs(quieter["volume"] - 0.55) < 1e-6
+    seeked = post(base, "/playback/seek", {"seconds": 1.0})["status"]
+    assert seeked["position_seconds"] >= 0.9
+
+    assert post(base, "/playback/loop")["status"]["loop"] is True
+
+    favored = post(base, "/session/favorite")
+    assert favored["favorite"] is True
+
+    records = get(base, "/history?limit=5")["records"]
+    assert len(records) == 1
+    assert records[0]["session_id"] == session_id
+    assert records[0]["favorite"] is True
+    assert records[0]["preset"] == "classic_lofi"
+
+    replayed = post(base, "/history/play", {"session_id": session_id})["status"]
+    assert replayed["state"] == "playing"
+
+    assert post(base, "/session/stop")["status"]["state"] == "idle"
+
+
+def test_meter_endpoint_idle_and_playing(daemon):
+    base, _ = daemon
+    idle = get(base, "/meter?bands=24&wave=48")
+    assert idle["ok"] is True
+    assert idle["meter"]["active"] is False
+    assert idle["meter"]["bands"] == []
+    assert idle["meter"]["wave"] == []
+
+    post(base, "/session/start", start_payload())
+    wait_state(base, {"playing"})
+    live = get(base, "/meter?bands=24&wave=48")
+    assert live["ok"] is True
+    assert live["meter"]["active"] is True
+    assert len(live["meter"]["bands"]) == 24
+    assert len(live["meter"]["wave"]) == 48
+    post(base, "/session/stop")
+
+
+def test_start_accepts_vibe_and_invalid_vibe_rejected(daemon):
+    base, _ = daemon
+    started = post(base, "/session/start", start_payload(vibe="rainy_melancholy"))
+    assert started["ok"] is True
+    assert started["status"]["state"] in {"planning", "generating", "ready", "playing"}
+    post(base, "/session/stop")
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/session/start", start_payload(vibe="not_a_vibe"))
+    assert excinfo.value.code == 400
+    body = json.loads(excinfo.value.read())
+    assert body["ok"] is False
+    assert "vibe" in body["error"].lower()
+
+
+def test_export_writes_files(daemon, tmp_path):
+    base, _ = daemon
+    post(base, "/session/start", start_payload())
+    wait_state(base, {"playing"})
+
+    export_dir = tmp_path / "exported"
+    result = post(base, "/export", {"directory": str(export_dir)})
+    assert result["ok"] is True
+    assert Path(result["audio_path"]).is_file()
+    assert Path(result["metadata_path"]).is_file()
+
+
+def test_rerun_echoes_request_and_starts_session(daemon):
+    base, _ = daemon
+    post(base, "/session/start", start_payload())
+    status = wait_state(base, {"playing"})
+    session_id = status["active_session_id"]
+
+    result = post(
+        base,
+        "/history/rerun",
+        {"session_id": session_id, "duration_minutes": 25},
+    )
+    assert result["ok"] is True
+    assert result["request"]["duration_minutes"] == 25
+    assert result["status"]["state"] == "generating"
+    wait_state(base, {"playing"})
+    records = get(base, "/history")["records"]
+    assert len(records) == 2
+
+
+def test_invalid_start_returns_400(daemon):
+    base, _ = daemon
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(
+            base,
+            "/session/start",
+            {"focus": "nope", "preset": "classic_lofi", "energy": "steady"},
+        )
+    assert excinfo.value.code == 400
+    body = json.loads(excinfo.value.read())
+    assert body["ok"] is False
+    assert body["error"]
+
+
+def test_rerun_missing_fields_returns_400(daemon):
+    base, _ = daemon
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/history/rerun", {"session_id": ""})
+    assert excinfo.value.code == 400
+
+
+def test_unknown_paths_return_404(daemon):
+    base, _ = daemon
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        get(base, "/nope")
+    assert excinfo.value.code == 404
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/nope")
+    assert excinfo.value.code == 404
+
+
+def test_shutdown_endpoint(daemon):
+    base, _ = daemon
+    assert post(base, "/shutdown") == {"ok": True}
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            get(base, "/health")
+        except (urllib.error.URLError, ConnectionError, OSError):
+            return
+        time.sleep(0.1)
+    pytest.fail("server did not shut down")

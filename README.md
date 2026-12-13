@@ -97,20 +97,45 @@ p       change music preset
 2       change duration
 3       change energy
 4       change style
+5       change vibe
+6       cycle keys pin (auto or preset motif)
+7       cycle drums pin (auto or preset drum feel)
+8       cycle bass pin (auto or preset bass behavior)
+9       change texture
 t       change theme
 [       lower volume
 ]       raise volume
 ,       rewind 10 seconds
 .       forward 10 seconds
 0       restart current audio
+l       toggle gapless loop playback
+f       star/unstar the active session
 e       export audio and metadata
+o       play a saved session from history (no regeneration)
+y       rerun a previous session at a longer duration
 h       open option guide
 Escape  stop editing the prompt or close the guide
 q       quit
 ```
 
-Focus, music preset, energy, style, and the free-form prompt are separate choices. The
+Press `o` to immediately play any recent saved session from disk without waiting
+for regeneration. Press `y` to open the rerun menu, pick a recent session by
+number, then press `Enter` to regenerate it at the next longer duration (or
+press a number to pick one). The rerun reuses the saved focus, preset, energy,
+style, vibe, texture, keys/drums/bass pins, prompt, and vocal mode — only the
+duration changes, and each rerun gets a fresh seed.
+
+Focus, music preset, energy, style, vibe, and the free-form prompt are separate choices. The
 prompt engine combines them into an ACE-Step prompt while leaving room for custom text.
+Named vibes (or free-form feeling words in `auto` mode) deterministically derive the
+musical key, tempo within the preset range, meter, and section-arc instrumentation.
+
+Keys `6`, `7`, and `8` pin the lead motif, drum feel, and bass behavior from the
+active preset's ten variants (`auto` lets the seed pick); switching presets
+resets any pin that does not exist in the new preset's pool. Key `9` cycles the
+production texture (clean, vinyl crackle, tape saturation, warm analog,
+cassette, room air). These choices — plus focus, preset, style, vibe, duration,
+energy, and vocal mode — are remembered between runs.
 
 Music comes from nine genre presets: `classic_lofi`, `neo_soul`, `ambient_tape`,
 `jazz_vinyl`, `lofi_house`, `synthwave`, `city_pop`, `boom_bap`, and `peaceful_piano`.

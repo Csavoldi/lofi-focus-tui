@@ -1,3 +1,5 @@
+import pytest
+
 from lofi_focus_tui.domain import EnergyLevel
 from lofi_focus_tui.options import (
     ENERGY_OPTIONS,
@@ -5,7 +7,11 @@ from lofi_focus_tui.options import (
     LEGACY_FOCUS_VALUES,
     PRESET_OPTIONS,
     STYLE_OPTIONS,
+    TEXTURE_OPTIONS,
+    VIBE_OPTIONS,
     PresetVariant,
+    TextureValue,
+    VibeValue,
 )
 
 
@@ -628,3 +634,271 @@ def test_every_music_preset_names_its_genre_for_the_caption():
     assert {
         value: option.genre_tags for value, option in PRESET_OPTIONS.items()
     } == expected
+
+
+def test_vibe_options_expose_exact_values_and_descriptions():
+    assert {
+        value: option.description for value, option in VIBE_OPTIONS.items()
+    } == {
+        "auto": "follows preset, energy, and free-form vibe text",
+        "warm_nostalgia": "golden-hour tape warmth, fond and unhurried",
+        "rainy_melancholy": "overcast window rain, tender minor harmony",
+        "midnight_flow": "focused nocturnal groove, sleek and steady",
+        "sunlit_calm": "open morning light, airy major warmth",
+        "dreamy_drift": "soft floating haze, wide reverbed tails",
+        "cozy_hearth": "intimate close-mic room, crackly and safe",
+        "neon_drive": "crisp nocturnal pulse, electric retro sheen",
+        "bittersweet_dusk": "wistful twilight chords, tender resolve",
+        "weightless_cosmos": "vast slow horizon, crystalline ambient expanse",
+    }
+
+
+def test_vibe_value_enum_matches_vibe_options():
+    assert set(VibeValue) == {
+        "auto",
+        "warm_nostalgia",
+        "rainy_melancholy",
+        "midnight_flow",
+        "sunlit_calm",
+        "dreamy_drift",
+        "cozy_hearth",
+        "neon_drive",
+        "bittersweet_dusk",
+        "weightless_cosmos",
+    }
+    assert set(VIBE_OPTIONS) == set(VibeValue)
+    for value, option in VIBE_OPTIONS.items():
+        assert option.value == value
+        assert isinstance(option.value, VibeValue)
+
+
+def test_session_request_vibe_defaults_and_normalizes():
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    request = SessionRequest(
+        preset="classic_lofi", duration_minutes=30, energy=EnergyLevel.STEADY
+    )
+    assert request.vibe == "auto"
+
+    request = SessionRequest(
+        preset="classic_lofi", duration_minutes=30, energy=EnergyLevel.STEADY, vibe="NEON_DRIVE"
+    )
+    assert request.vibe == "neon_drive"
+
+
+def test_session_request_vibe_rejects_unknown_value():
+    from pydantic import ValidationError
+
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    with pytest.raises(ValidationError):
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy=EnergyLevel.STEADY,
+            vibe="vaporwave_trance",
+        )
+
+
+def test_session_request_blank_vibe_falls_back_to_auto():
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    for blank in (None, "", "   "):
+        request = SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy=EnergyLevel.STEADY,
+            vibe=blank,
+        )
+        assert request.vibe == "auto"
+
+
+def test_composition_blueprint_vibe_descriptor_defaults():
+    from lofi_focus_tui.domain import CompositionBlueprint
+
+    blueprint = CompositionBlueprint(
+        session_id="s1",
+        seed=42,
+        focus="deep_work",
+        focus_constraints=["stable tempo"],
+        tempo_bpm=85,
+        key_center="A Minor",
+        harmonic_palette=["i", "iv"],
+        motif="m",
+        drum_feel="d",
+        bass_behavior="b",
+        texture_layers=["keys"],
+        arrangement_sections=["steady_work"],
+        boundary_constraints=["x"],
+    )
+    assert blueprint.vibe == "auto"
+    assert blueprint.vibe_mood == ""
+    assert blueprint.vibe_articulation == ""
+    assert blueprint.vibe_space == ""
+    assert blueprint.vibe_patina == ""
+
+
+def test_session_plan_defaults_vibe_to_auto():
+    from lofi_focus_tui.domain import EnergyLevel, SessionPhase, SessionPlan
+
+    plan = SessionPlan(
+        session_id="s1",
+        focus="deep_work",
+        seed=42,
+        preset="classic_lofi",
+        duration_minutes=30,
+        energy=EnergyLevel.STEADY,
+        phases=[SessionPhase.STEADY_WORK],
+        tempo_range=(80, 90),
+        key_center="A Minor",
+        style_traits=[],
+        avoid_traits=[],
+        focus_constraints=[],
+        continuity_requirements=[],
+    )
+    assert plan.vibe == "auto"
+
+
+def test_texture_options_expose_exact_values_and_descriptions():
+    assert {
+        value: option.description for value, option in TEXTURE_OPTIONS.items()
+    } == {
+        "clean": "clean studio polish",
+        "vinyl_crackle": "vinyl crackle",
+        "tape_saturation": "tape saturation",
+        "warm_analog": "warm analog character",
+        "cassette": "soft cassette fuzz",
+        "room_air": "gentle room air",
+    }
+
+
+def test_texture_value_enum_matches_texture_options():
+    assert set(TextureValue) == {
+        "clean",
+        "vinyl_crackle",
+        "tape_saturation",
+        "warm_analog",
+        "cassette",
+        "room_air",
+    }
+    assert set(TEXTURE_OPTIONS) == set(TextureValue)
+    for value, option in TEXTURE_OPTIONS.items():
+        assert option.value == value
+        assert isinstance(option.value, TextureValue)
+        assert option.caption_phrase
+
+
+def test_every_preset_declares_a_known_default_texture():
+    for option in PRESET_OPTIONS.values():
+        assert option.default_texture in TEXTURE_OPTIONS
+
+
+def test_preset_default_textures_are_exact():
+    assert {
+        value: option.default_texture for value, option in PRESET_OPTIONS.items()
+    } == {
+        "classic_lofi": TextureValue.VINYL_CRACKLE,
+        "neo_soul": TextureValue.WARM_ANALOG,
+        "ambient_tape": TextureValue.TAPE_SATURATION,
+        "jazz_vinyl": TextureValue.VINYL_CRACKLE,
+        "lofi_house": TextureValue.TAPE_SATURATION,
+        "synthwave": TextureValue.CLEAN,
+        "city_pop": TextureValue.CLEAN,
+        "boom_bap": TextureValue.VINYL_CRACKLE,
+        "peaceful_piano": TextureValue.ROOM_AIR,
+    }
+
+
+def test_session_request_texture_defaults_and_normalizes():
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    request = SessionRequest(
+        preset="classic_lofi", duration_minutes=30, energy=EnergyLevel.STEADY
+    )
+    assert request.texture is None
+    assert request.keys_choice is None
+    assert request.drums_choice is None
+    assert request.bass_choice is None
+
+    request = SessionRequest(
+        preset="classic_lofi",
+        duration_minutes=30,
+        energy=EnergyLevel.STEADY,
+        texture="vinyl_crackle",
+    )
+    assert request.texture == "vinyl_crackle"
+
+
+def test_session_request_texture_rejects_unknown_value():
+    from pydantic import ValidationError
+
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    with pytest.raises(ValidationError):
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy=EnergyLevel.STEADY,
+            texture="gargle",
+        )
+
+
+def test_session_request_blank_texture_falls_back_to_none():
+    from lofi_focus_tui.domain import EnergyLevel, SessionRequest
+
+    for blank in (None, "", "   "):
+        request = SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy=EnergyLevel.STEADY,
+            texture=blank,
+        )
+        assert request.texture is None
+
+
+def test_session_plan_texture_and_pins_default_to_none():
+    from lofi_focus_tui.domain import EnergyLevel, SessionPhase, SessionPlan
+
+    plan = SessionPlan(
+        session_id="s1",
+        focus="deep_work",
+        seed=42,
+        preset="classic_lofi",
+        duration_minutes=30,
+        energy=EnergyLevel.STEADY,
+        phases=[SessionPhase.STEADY_WORK],
+        tempo_range=(80, 90),
+        key_center="A Minor",
+        style_traits=[],
+        avoid_traits=[],
+        focus_constraints=[],
+        continuity_requirements=[],
+    )
+    assert plan.texture is None
+    assert plan.keys_choice is None
+    assert plan.drums_choice is None
+    assert plan.bass_choice is None
+
+
+def test_composition_blueprint_texture_and_pins_default_to_none():
+    from lofi_focus_tui.domain import CompositionBlueprint
+
+    blueprint = CompositionBlueprint(
+        session_id="s1",
+        seed=42,
+        focus="deep_work",
+        focus_constraints=["stable tempo"],
+        tempo_bpm=85,
+        key_center="A Minor",
+        harmonic_palette=["i", "iv"],
+        motif="m",
+        drum_feel="d",
+        bass_behavior="b",
+        texture_layers=["keys"],
+        arrangement_sections=["steady_work"],
+        boundary_constraints=["x"],
+    )
+    assert blueprint.texture is None
+    assert blueprint.keys_choice is None
+    assert blueprint.drums_choice is None
+    assert blueprint.bass_choice is None

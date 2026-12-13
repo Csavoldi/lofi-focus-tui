@@ -1,3 +1,5 @@
+import os
+
 from lofi_focus_tui.audio.cache import (
     default_history_path,
     default_output_dir,
@@ -66,7 +68,12 @@ def build_model(config: AppConfig | GenerationConfig) -> ModelAdapter:
 
 
 def build_playback(config: PlaybackConfig) -> PlaybackManager:
-    player = SoundDevicePlayer() if SoundDevicePlayer.available() else NullPlayer()
+    forced = os.environ.get("LOFI_PLAYBACK", "").strip().lower()
+    silent = forced in {"none", "null", "off", "disabled"}
+    if silent or not SoundDevicePlayer.available():
+        player = NullPlayer()
+    else:
+        player = SoundDevicePlayer()
     return PlaybackManager(player=player, volume=config.volume, fade_seconds=config.fade_seconds)
 
 

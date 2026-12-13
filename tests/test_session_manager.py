@@ -17,7 +17,8 @@ from lofi_focus_tui.domain import BackendState, EnergyLevel, SessionRequest
 from lofi_focus_tui.generation.base import GenerationCancelledError, GenerationResult
 from lofi_focus_tui.generation.mock import MockModelAdapter
 from lofi_focus_tui.generation.settings import GenerationSettings
-from lofi_focus_tui.history import HistoryStore
+from lofi_focus_tui.history import HistoryStore, SessionRecord
+from lofi_focus_tui.options import PRESET_OPTIONS
 
 
 def make_request(generation=None):
@@ -1648,3 +1649,350 @@ def test_delayed_cleanup_waits_for_worker_to_stop():
     manager.wait_for_active_task()
 
     assert model.closed.is_set()
+
+
+def make_rerun_record(
+    store: HistoryStore,
+    tmp_path,
+    metadata=None,
+    write_metadata=True,
+    session_id="abc12345-def",
+    tags=None,
+):
+    metadata_path = tmp_path / f"{session_id}-metadata.json"
+    if write_metadata:
+        payload = json.dumps(metadata if metadata is not None else {})
+        metadata_path.write_text(payload, encoding="utf-8")
+    record = SessionRecord(
+        session_id=session_id,
+        preset="classic_lofi",
+        focus="coding",
+        created_at="2026-10-24T20:00:00+00:00",
+        duration_seconds=300,
+        audio_path=str(tmp_path / "audio.wav"),
+        metadata_path=str(metadata_path),
+        seed=7,
+        tags=tags if tags is not None else ["lofi", "neo_soul"],
+    )
+    store.append(record)
+    return record
+
+
+def test_build_rerun_request_reuses_saved_request_with_new_duration(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    make_rerun_record(
+        store,
+        tmp_path,
+        metadata={
+            "request": {
+                "focus": "reading",
+                "preset": "classic_lofi",
+                "duration_minutes": 5,
+                "energy": "high",
+                "style_tags": ["rainy", "mellow"],
+                "prompt": "rainy window light",
+                "vocal_mode": "vocals",
+                "vibe": "rainy_melancholy",
+                "texture": "vinyl_crackle",
+                "keys_choice": PRESET_OPTIONS["classic_lofi"].variants[0].motif,
+                "drums_choice": PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel,
+                "bass_choice": PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior,
+            }
+        },
+    )
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 25)
+
+    assert request.focus == "reading"
+    assert request.preset == "classic_lofi"
+    assert request.duration_minutes == 25
+    assert str(request.energy) in ("high", "EnergyLevel.HIGH")
+    assert request.style_tags == ["rainy", "mellow"]
+    assert request.prompt == "rainy window light"
+    assert request.vocal_mode == "vocals"
+    assert request.avoid_tags == []
+    assert request.vibe == "rainy_melancholy"
+    assert request.texture == "vinyl_crackle"
+    assert request.keys_choice == PRESET_OPTIONS["classic_lofi"].variants[0].motif
+    assert request.drums_choice == PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel
+    assert request.bass_choice == PRESET_OPTIONS["classic_lofi"].variants[0].bass_behavior
+    assert request.seed is None
+
+
+def test_build_rerun_request_falls_back_when_metadata_unreadable(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    make_rerun_record(
+        store,
+        tmp_path,
+        write_metadata=False,
+        tags=["lofi", "neo_soul", "legacy_preset:reading"],
+    )
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 45)
+
+    assert request.focus == "coding"
+    assert request.duration_minutes == 45
+    assert request.style_tags == ["lofi", "neo_soul"]
+    assert str(request.energy) in ("steady", "EnergyLevel.STEADY")
+    assert request.prompt == ""
+    assert request.vocal_mode == "instrumental"
+    assert request.avoid_tags == ["vocals"]
+    assert request.vibe == "auto"
+
+
+@pytest.mark.parametrize("saved_vibe", [None, "", "removed_vibe"])
+def test_build_rerun_request_defaults_vibe_when_missing_or_stale(tmp_path, saved_vibe):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    saved_request = {
+        "focus": "deep_work",
+        "preset": "classic_lofi",
+        "duration_minutes": 5,
+        "energy": "steady",
+        "style_tags": ["lofi", "neo_soul"],
+    }
+    if saved_vibe is not None:
+        saved_request["vibe"] = saved_vibe
+    make_rerun_record(store, tmp_path, metadata={"request": saved_request})
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 25)
+
+    assert request.vibe == "auto"
+
+
+def test_build_rerun_request_defaults_texture_and_pins_when_missing(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    make_rerun_record(
+        store,
+        tmp_path,
+        metadata={"request": {"focus": "deep_work", "preset": "classic_lofi"}},
+    )
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 25)
+
+    assert request.texture is None
+    assert request.keys_choice is None
+    assert request.drums_choice is None
+    assert request.bass_choice is None
+
+
+@pytest.mark.parametrize(
+    "saved_value",
+    ["not_a_texture", "", None, 42],
+)
+def test_build_rerun_request_defaults_texture_when_missing_or_stale(tmp_path, saved_value):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    saved_request = {
+        "focus": "deep_work",
+        "preset": "classic_lofi",
+        "duration_minutes": 5,
+        "energy": "steady",
+        "style_tags": ["lofi", "neo_soul"],
+    }
+    if saved_value is not None:
+        saved_request["texture"] = saved_value
+    make_rerun_record(store, tmp_path, metadata={"request": saved_request})
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 25)
+
+    assert request.texture is None
+
+
+def test_build_rerun_request_drops_pins_not_in_preset_pool(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    saved_request = {
+        "focus": "deep_work",
+        "preset": "classic_lofi",
+        "duration_minutes": 5,
+        "energy": "steady",
+        "style_tags": ["lofi", "neo_soul"],
+        "keys_choice": "a pin from another preset",
+        "drums_choice": PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel,
+        "bass_choice": "also not in the pool",
+    }
+    make_rerun_record(store, tmp_path, metadata={"request": saved_request})
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    request = manager.build_rerun_request("abc12345-def", 25)
+
+    assert request.keys_choice is None
+    assert request.drums_choice == PRESET_OPTIONS["classic_lofi"].variants[0].drum_feel
+    assert request.bass_choice is None
+
+
+def test_build_rerun_request_rejects_unknown_session(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    with pytest.raises(ValueError, match="Unknown session"):
+        manager.build_rerun_request("missing", 25)
+
+
+def test_recent_records_returns_newest_first(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    make_rerun_record(store, tmp_path, session_id="older-1")
+    make_rerun_record(store, tmp_path, session_id="newer-2")
+    manager = SessionManager(model=MockModelAdapter(), history_store=store)
+
+    records = manager.recent_records()
+
+    assert [record.session_id for record in records] == ["newer-2", "older-1"]
+
+
+def test_health_transitions_finished_playback_to_ready(tmp_path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=1,
+    )
+    try:
+        manager.start_session(make_request())
+        status = manager.wait_for_active_task(timeout=2.0)
+        assert status.state == BackendState.PLAYING
+
+        manager.playback.player.seek(100.0)
+        manager.playback.player.stop()
+        finished = manager.health()
+        assert finished.state == BackendState.READY
+        assert finished.message == "finished"
+
+        restarted = manager.restart_playback()
+        assert restarted.state == BackendState.PLAYING
+    finally:
+        manager.shutdown()
+
+
+def test_toggle_loop_updates_status():
+    manager = SessionManager(model=MockModelAdapter())
+    try:
+        assert manager.health().loop is False
+        assert manager.toggle_loop().loop is True
+        assert manager.toggle_loop().loop is False
+    finally:
+        manager.shutdown()
+
+
+def test_toggle_favorite_marks_active_session_and_refreshes_recent_labels(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    output = OutputManager(tmp_path / "outputs")
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        output_manager=output,
+        history_store=store,
+        render_seconds_limit=1,
+    )
+    try:
+        manager.start_session(make_request())
+        status = manager.wait_for_active_task(timeout=2.0)
+        assert status.active_session_id is not None
+
+        fav, updated = manager.toggle_favorite()
+        assert fav is True
+        assert any(label.endswith(" *") for label in updated.recent_sessions)
+        assert store.find(status.active_session_id).favorite is True
+
+        fav2, updated2 = manager.toggle_favorite()
+        assert fav2 is False
+        assert all(not label.endswith(" *") for label in updated2.recent_sessions)
+    finally:
+        manager.shutdown()
+
+
+def test_play_history_loads_saved_audio_from_disk(tmp_path):
+    store = HistoryStore(tmp_path / "history.jsonl")
+    output = OutputManager(tmp_path / "outputs")
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        output_manager=output,
+        history_store=store,
+        render_seconds_limit=1,
+    )
+    try:
+        manager.start_session(make_request())
+        first = manager.wait_for_active_task(timeout=2.0)
+        session_id = first.active_session_id
+        assert session_id is not None
+        manager.stop_session()
+        assert manager.health().state == BackendState.IDLE
+
+        replayed = manager.play_history(session_id)
+        assert replayed.state == BackendState.PLAYING
+        assert replayed.active_session_id == session_id
+        assert replayed.output_path == first.output_path
+        assert replayed.duration_seconds > 0.0
+    finally:
+        manager.shutdown()
+
+
+def test_quality_report_preserves_paused_state(tmp_path):
+    from lofi_focus_tui.presets import expand_preset
+    from lofi_focus_tui.quality import QualityReport, QualityScores
+
+    manager = SessionManager(model=MockModelAdapter(), render_seconds_limit=1)
+    try:
+        manager.start_session(make_request())
+        manager.wait_for_active_task(timeout=2.0)
+        paused = manager.pause_session()
+        assert paused.state == BackendState.PAUSED
+
+        active_task = manager._tasks[paused.active_task_id]
+        plan = expand_preset(make_request())
+        report = QualityReport(scores=QualityScores(pq=8.4))
+        manager._record_quality_report(active_task, plan, manager.playback.current, report, "cpu")
+        after = manager.health()
+        assert after.state == BackendState.PAUSED
+        assert "paused · quality PQ 8.4" == after.message
+    finally:
+        manager.shutdown()
+
+
+def test_live_generation_fields_clamps_finalizing_and_preserves_stage(monkeypatch):
+    import lofi_focus_tui.backend.session_manager as sm_mod
+    from lofi_focus_tui.domain import BackendStatus
+
+    now_value = 1483.0
+    monkeypatch.setattr(sm_mod, "monotonic", lambda: now_value)
+
+    manager = SessionManager(model=MockModelAdapter())
+    try:
+        manager._generation_started = 1000.0
+        manager._chunk_started = 1450.0
+        manager._chunk_seconds = 600.0
+        manager._status_message_at = 1470.0  # >4s old so live message refreshes
+
+        done_chunk_status = BackendStatus(
+            state=BackendState.GENERATING,
+            message="generated chunk 3/3",
+            progress=0.95,
+            chunk_index=3,
+            chunk_count=3,
+        )
+        fields = manager._live_generation_fields_locked(done_chunk_status)
+        assert fields["progress"] == 0.95
+        assert fields["message"] == "finalizing audio, 483s elapsed"
+        assert "4/3" not in fields["message"]
+
+        scoring_status = done_chunk_status.model_copy(
+            update={"message": "scoring audio quality", "progress": 0.96}
+        )
+        scoring_fields = manager._live_generation_fields_locked(scoring_status)
+        assert scoring_fields["progress"] == 0.96
+        assert scoring_fields["message"] == "scoring audio quality, 483s elapsed"
+
+        mastering_status = done_chunk_status.model_copy(
+            update={"message": "mastering & saving audio", "progress": 0.97}
+        )
+        mastering_fields = manager._live_generation_fields_locked(mastering_status)
+        assert mastering_fields["progress"] == 0.97
+        assert mastering_fields["message"] == "mastering & saving audio, 483s elapsed"
+
+        active_chunk_status = done_chunk_status.model_copy(
+            update={"message": "generating", "chunk_index": 2, "chunk_count": 3}
+        )
+        active_fields = manager._live_generation_fields_locked(active_chunk_status)
+        assert active_fields["message"] == "generating chunk 3/3, 483s elapsed"
+    finally:
+        manager.shutdown()

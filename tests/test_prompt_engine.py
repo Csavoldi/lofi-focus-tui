@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from lofi_focus_tui.composition import create_blueprint, create_chunk_blueprint
 from lofi_focus_tui.domain import CompositionBlueprint, EnergyLevel, SessionPlan, SessionRequest
 from lofi_focus_tui.generation.prompt_engine import (
+    MAX_CORE_TAGS,
     MAX_PROMPT_LENGTH,
     append_prompt_parts,
     compose_enriched_prompt,
@@ -367,3 +368,215 @@ def test_composition_blueprint_defaults_new_fields_when_validating_old_payload()
     assert CompositionBlueprint.model_validate(
         {**payload, "vocal_mode": "  VoCaLs "}
     ).vocal_mode == "vocals"
+
+
+def _count_core_tags(caption: str) -> int:
+    header = caption.split(". ", 1)[0]
+    if ": " in header:
+        style, instruments = header.split(": ", 1)
+        style_tags = [tag.strip() for tag in style.split(",") if tag.strip()]
+        inst_tags = [tag.strip() for tag in instruments.split(",") if tag.strip()]
+        return len(style_tags) + len(inst_tags) + 1  # +1 for qualitative tempo slot
+    return len([tag.strip() for tag in header.split(",") if tag.strip()]) + 1
+
+
+def test_compose_local_prompt_enforces_12_tag_budget_with_priority_drops(golden_blueprint):
+    overloaded = golden_blueprint.model_copy(
+        update={
+            "genre_tags": "jazz, vinyl",
+            "vibe_mood": "warm nostalgic",
+            "motif": "rhodes melody",
+            "drum_feel": "brushed kit",
+            "bass_behavior": "upright bass",
+            "texture_layers": [
+                "rain",
+                "coffee chatter",
+                "distant train",
+                "fireplace",
+                "wind chimes",
+                "sustained warm pad bed",
+            ],
+            "vibe_articulation": "laid-back pocketed phrasing",
+            "vibe_space": "warm balanced stereo space",
+            "vibe_patina": "soft analog warmth",
+        }
+    )
+
+    caption = compose_local_prompt(overloaded)
+
+    assert _count_core_tags(caption) <= MAX_CORE_TAGS
+    # Protected core tags and smoothness pad bed must never drop.
+    for protected in (
+        "jazz",
+        "vinyl",
+        "warm nostalgic",
+        "relaxed instrumental lo-fi:",
+        "rhodes melody",
+        "brushed kit",
+        "upright bass",
+        "easy mid-tempo pulse",
+        "continuous pad bed under the beat",
+    ):
+        assert protected in caption
+    # Lowest-priority patina and space drop before articulation / earlier textures.
+    assert "soft analog warmth" not in caption
+    assert "warm balanced stereo space" not in caption
+    assert "wind chimes" not in caption
+    assert "laid-back pocketed phrasing" in caption
+
+
+def test_compose_local_prompt_suppresses_conflicting_patina_and_space(golden_blueprint):
+    dusty_conflict = golden_blueprint.model_copy(
+        update={
+            "genre_tags": "jazz, vinyl",
+            "texture_layers": ["dusty tape", "intimate room"],
+            "vibe_patina": "clean polished studio sheen",
+            "vibe_space": "wide lush ambient reverb",
+        }
+    )
+    dusty_caption = compose_local_prompt(dusty_conflict)
+    assert "clean polished studio sheen" not in dusty_caption
+    assert "wide lush ambient reverb" not in dusty_caption
+
+    clean_conflict = golden_blueprint.model_copy(
+        update={
+            "genre_tags": "ambient",
+            "texture_layers": ["clean studio synth"],
+            "vibe_patina": "warm tape saturation and subtle vinyl dust",
+            "vibe_space": "intimate close-mic room",
+        }
+    )
+    clean_caption = compose_local_prompt(clean_conflict)
+    assert "warm tape saturation" not in clean_caption
+    assert "intimate close-mic room" not in clean_caption
+
+
+def test_compose_local_prompt_strips_negated_user_vibe_text(golden_blueprint):
+    negated = golden_blueprint.model_copy(update={"prompt": "not dark, cozy coffee shop"})
+    caption = compose_local_prompt(negated)
+    assert "cozy coffee shop" in caption
+    assert "not dark" not in caption.lower()
+
+    negated_only = golden_blueprint.model_copy(update={"prompt": "not melancholic"})
+    only_caption = compose_local_prompt(negated_only)
+    assert "not melancholic" not in only_caption.lower()
+
+
+def test_compose_instrumental_lyrics_duration_aware_and_single_arg_compatible():
+    rainy_bp = create_blueprint(
+        expand_preset(make_request(vibe="rainy_melancholy", energy=EnergyLevel.LOW, seed=4))
+    )
+    sunlit_bp = create_blueprint(
+        expand_preset(make_request(vibe="sunlit_calm", energy=EnergyLevel.LOW, seed=4))
+    )
+
+    # Single-arg legacy call and short durations stay "[Instrumental]".
+    assert compose_instrumental_lyrics(rainy_bp) == "[Instrumental]"
+    assert compose_instrumental_lyrics(rainy_bp, duration_seconds=30) == "[Instrumental]"
+
+    # Long single-track durations produce vibe-shaped multi-section arcs.
+    rainy_arc = compose_instrumental_lyrics(rainy_bp, duration_seconds=180)
+    sunlit_arc = compose_instrumental_lyrics(sunlit_bp, duration_seconds=180)
+    for tag in ("[Intro", "[Main Theme", "[Development", "[Bridge", "[Outro"):
+        assert tag in rainy_arc
+        assert tag in sunlit_arc
+    assert rainy_arc != sunlit_arc
+
+    # Multi-chunk blueprints preserve section-boundary tags regardless of duration.
+    chunk = create_chunk_blueprint(
+        expand_preset(make_request(vibe="rainy_melancholy", seed=4)),
+        chunk_index=1,
+        chunk_count=3,
+    )
+    assert compose_instrumental_lyrics(chunk, duration_seconds=180) == "[Main Theme - steady]"
+
+    # Vocal mode always returns empty string.
+    vocal_bp = rainy_bp.model_copy(update={"vocal_mode": "vocals"})
+    assert compose_instrumental_lyrics(vocal_bp, duration_seconds=180) == ""
+
+
+def test_compose_local_prompt_includes_texture_caption_phrase():
+    """Texture caption phrase is included in core budget when set."""
+
+    blueprint = CompositionBlueprint(
+        session_id="session",
+        seed=1,
+        prompt="",
+        texture_layers=["soft piano"],
+        motif="motif",
+        drum_feel="drums",
+        bass_behavior="bass",
+        energy=EnergyLevel.STEADY,
+        focus="deep_work",
+        focus_constraints=[],
+        tempo_bpm=80,
+        key_center="D minor",
+        meter="4/4",
+        arrangement_sections=["steady_work"],
+        boundary_constraints=[],
+        harmonic_palette=[],
+        texture="vinyl_crackle",
+    )
+    caption = compose_local_prompt(blueprint)
+    # Texture phrase should appear in caption
+    assert "vinyl crackle" in caption
+
+
+def test_compose_local_prompt_texture_conflict_suppresses_patina():
+    """When texture covers similar cues, patina is suppressed to avoid duplication."""
+    blueprint = CompositionBlueprint(
+        session_id="session",
+        seed=1,
+        prompt="",
+        texture_layers=["soft piano"],
+        motif="motif",
+        drum_feel="drums",
+        bass_behavior="bass",
+        energy=EnergyLevel.STEADY,
+        focus="deep_work",
+        focus_constraints=[],
+        tempo_bpm=80,
+        key_center="D minor",
+        meter="4/4",
+        arrangement_sections=["steady_work"],
+        boundary_constraints=[],
+        harmonic_palette=[],
+        texture="tape_saturation",
+        vibe_patina="warm tape saturation and subtle vinyl dust",
+    )
+    caption = compose_local_prompt(blueprint)
+    # Texture phrase should appear
+    assert "tape saturation" in caption
+    # Patina should be suppressed because texture already covers tape/vinyl cues
+    # The patina phrase contains "tape" and "vinyl" which conflict with texture
+    assert "warm tape saturation and subtle vinyl dust" not in caption
+
+
+def test_compose_local_prompt_texture_respects_12_tag_budget():
+    """Texture phrase is included within the 12-tag budget."""
+    blueprint = CompositionBlueprint(
+        session_id="session",
+        seed=1,
+        prompt="",
+        texture_layers=["rain", "coffee chatter", "sustained warm pad bed"],
+        motif="rhodes melody",
+        drum_feel="brushed kit",
+        bass_behavior="upright bass",
+        energy=EnergyLevel.STEADY,
+        focus="deep_work",
+        focus_constraints=[],
+        tempo_bpm=80,
+        key_center="D minor",
+        meter="4/4",
+        arrangement_sections=["steady_work"],
+        boundary_constraints=[],
+        harmonic_palette=[],
+        genre_tags="jazz",
+        vibe_mood="warm nostalgic",
+        texture="warm_analog",
+    )
+    caption = compose_local_prompt(blueprint)
+    # Should respect budget
+    assert _count_core_tags(caption) <= MAX_CORE_TAGS
+    # Texture phrase should be present (not dropped)
+    assert "warm analog character" in caption

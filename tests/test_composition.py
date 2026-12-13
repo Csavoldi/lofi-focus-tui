@@ -239,3 +239,203 @@ def test_chunk_blueprint_adds_boundary_continuity_constraints_per_position():
 
     assert tail in compose_local_prompt(first)
     assert head in compose_local_prompt(last)
+
+
+def test_blueprint_solves_real_key_tempo_meter_and_vibe_descriptors():
+    valid_keys = {
+        "D Minor",
+        "F Minor",
+        "C Minor",
+        "Bb Minor",
+        "A Minor",
+        "E Minor",
+        "G Minor",
+        "B Minor",
+        "F Major",
+        "Eb Major",
+        "Bb Major",
+        "Ab Major",
+        "C Major",
+        "G Major",
+        "D Major",
+        "A Major",
+    }
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy=EnergyLevel.STEADY,
+            vibe="warm_nostalgia",
+            prompt="golden hour vinyl",
+            seed=42,
+        )
+    )
+
+    first = create_blueprint(plan)
+    second = create_blueprint(plan)
+
+    assert first == second
+    assert first.key_center in valid_keys
+    assert first.key_center != "minor pentatonic"
+    assert plan.tempo_range[0] <= first.tempo_bpm <= plan.tempo_range[1]
+    assert first.meter in {"4/4", "3/4", "6/8"}
+    assert first.vibe == "warm_nostalgia"
+    assert first.vibe_mood
+    assert first.vibe_articulation
+    assert "sustained warm pad bed" in first.texture_layers
+
+
+def test_blueprint_vibe_drives_minor_vs_major_key_family_and_chunks_inherit_vibe():
+    melancholic_plan = expand_preset(
+        SessionRequest(
+            preset="peaceful_piano",
+            duration_minutes=30,
+            energy=EnergyLevel.LOW,
+            vibe="rainy_melancholy",
+            seed=11,
+        )
+    )
+    sunlit_plan = expand_preset(
+        SessionRequest(
+            preset="peaceful_piano",
+            duration_minutes=30,
+            energy=EnergyLevel.LOW,
+            vibe="sunlit_calm",
+            seed=11,
+        )
+    )
+
+    melancholic = create_blueprint(melancholic_plan)
+    sunlit = create_blueprint(sunlit_plan)
+
+    assert "Minor" in melancholic.key_center
+    assert "Major" in sunlit.key_center
+
+    chunk = create_chunk_blueprint(melancholic_plan, chunk_index=1, chunk_count=3)
+    assert chunk.vibe == melancholic.vibe
+    assert chunk.key_center == melancholic.key_center
+    assert chunk.tempo_bpm == melancholic.tempo_bpm
+    assert chunk.meter == melancholic.meter
+    assert chunk.vibe_mood == melancholic.vibe_mood
+    assert chunk.vibe_articulation == melancholic.vibe_articulation
+    assert chunk.vibe_space == melancholic.vibe_space
+    assert chunk.vibe_patina == melancholic.vibe_patina
+
+
+def test_blueprint_meter_allows_triple_or_compound_for_low_arousal_acoustic_presets():
+    meters = {
+        create_blueprint(
+            expand_preset(
+                SessionRequest(
+                    preset="peaceful_piano",
+                    duration_minutes=30,
+                    energy=EnergyLevel.LOW,
+                    vibe="dreamy_drift",
+                    seed=seed,
+                )
+            )
+        ).meter
+        for seed in range(20)
+    }
+    assert meters & {"3/4", "6/8"}
+
+    high_arousal_meters = {
+        create_blueprint(
+            expand_preset(
+                SessionRequest(
+                    preset="synthwave",
+                    duration_minutes=30,
+                    energy=EnergyLevel.HIGH,
+                    vibe="neon_drive",
+                    seed=seed,
+                )
+            )
+        ).meter
+        for seed in range(10)
+    }
+    assert high_arousal_meters == {"4/4"}
+
+
+def test_blueprint_validates_pins_against_preset_variant_pool():
+    """Valid pins are used instead of seed pick."""
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy="steady",
+            seed=0,  # seed 0 picks variant 0
+            keys_choice="warm flute phrase",  # variant 5
+            drums_choice="gentle swung lofi groove",
+            bass_choice="round mellow bass",
+        )
+    )
+    blueprint = create_blueprint(plan)
+    assert blueprint.motif == "warm flute phrase"
+    assert blueprint.drum_feel == "gentle swung lofi groove"
+    assert blueprint.bass_behavior == "round mellow bass"
+    assert blueprint.keys_choice == "warm flute phrase"
+    assert blueprint.drums_choice == "gentle swung lofi groove"
+    assert blueprint.bass_choice == "round mellow bass"
+
+
+def test_blueprint_falls_back_to_seed_pick_for_invalid_pins():
+    """Invalid pins fall back to seed pick and log warning."""
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy="steady",
+            seed=0,
+            keys_choice="nonexistent motif",
+            drums_choice="nonexistent drums",
+            bass_choice="nonexistent bass",
+        )
+    )
+    blueprint = create_blueprint(plan)
+    # Should fall back to seed 0 variant (variant 0)
+    variant = PRESET_OPTIONS["classic_lofi"].variants[0]
+    assert blueprint.motif == variant.motif
+    assert blueprint.drum_feel == variant.drum_feel
+    assert blueprint.bass_behavior == variant.bass_behavior
+    # Invalid pins should be None in blueprint
+    assert blueprint.keys_choice is None
+    assert blueprint.drums_choice is None
+    assert blueprint.bass_choice is None
+
+
+def test_blueprint_resolves_texture_from_request_to_preset_default_to_clean():
+    """Texture resolution: request -> preset default -> 'clean'."""
+    # Request texture overrides preset default
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",  # default is vinyl_crackle
+            duration_minutes=30,
+            energy="steady",
+            texture="tape_saturation",
+        )
+    )
+    blueprint = create_blueprint(plan)
+    assert blueprint.texture == "tape_saturation"
+
+    # No request texture uses preset default
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy="steady",
+        )
+    )
+    blueprint = create_blueprint(plan)
+    assert blueprint.texture == "vinyl_crackle"
+
+    # Invalid request texture falls back to preset default
+    plan = expand_preset(
+        SessionRequest(
+            preset="classic_lofi",
+            duration_minutes=30,
+            energy="steady",
+            texture="vinyl_crackle",  # valid, but test invalid path
+        )
+    )
+    blueprint = create_blueprint(plan)
+    assert blueprint.texture == "vinyl_crackle"

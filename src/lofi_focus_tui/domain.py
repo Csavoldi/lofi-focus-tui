@@ -47,6 +47,13 @@ class SessionRequest(BaseModel):
     seed: int | None = Field(default=None, ge=0)
     prompt: str = ""
     vocal_mode: Literal["instrumental", "vocals"] = "instrumental"
+    vibe: str = "auto"
+    # Texture cycler selection (None = use the active preset's default texture).
+    texture: str | None = None
+    # Arrangement pins cycling the active preset's variant pool (None = auto).
+    keys_choice: str | None = None
+    drums_choice: str | None = None
+    bass_choice: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -101,6 +108,31 @@ class SessionRequest(BaseModel):
             return value
         return value.strip().lower()
 
+    @field_validator("vibe", mode="before")
+    @classmethod
+    def normalize_vibe(cls, value):
+        from lofi_focus_tui.options import VIBE_OPTIONS
+
+        if value is None or not isinstance(value, str) or not value.strip():
+            return "auto"
+        value = value.strip().lower()
+        if value not in VIBE_OPTIONS:
+            raise ValueError(f"Unknown vibe: {value}")
+        return value
+
+    @field_validator("texture", mode="before")
+    @classmethod
+    def normalize_texture(cls, value):
+        from lofi_focus_tui.options import TEXTURE_OPTIONS
+
+        if value is None or not isinstance(value, str) or not value.strip():
+            return None
+        value = value.strip().lower()
+        if value not in TEXTURE_OPTIONS:
+            raise ValueError(f"Unknown texture: {value}")
+        return value
+
+
 
 class VolumeAdjustment(BaseModel):
     delta: float = Field(ge=-1.0, le=1.0)
@@ -136,6 +168,12 @@ class SessionPlan(BaseModel):
     continuity_requirements: list[str]
     prompt: str = ""
     vocal_mode: Literal["instrumental", "vocals"] = "instrumental"
+    vibe: str = "auto"
+    # Texture and arrangement pins threaded from SessionRequest (None = auto/preset default).
+    texture: str | None = None
+    keys_choice: str | None = None
+    drums_choice: str | None = None
+    bass_choice: str | None = None
 
     @field_validator("vocal_mode", mode="before")
     @classmethod
@@ -167,6 +205,17 @@ class CompositionBlueprint(BaseModel):
     vocal_mode: Literal["instrumental", "vocals"] = "instrumental"
     energy: EnergyLevel = EnergyLevel.STEADY
     quality_adjustments: list[str] = Field(default_factory=list)
+    vibe: str = "auto"
+    vibe_mood: str = ""
+    vibe_articulation: str = ""
+    vibe_space: str = ""
+    vibe_patina: str = ""
+    # Effective texture for caption assembly (resolved: request -> preset default -> clean).
+    texture: str | None = None
+    # Arrangement pins honored by create_blueprint (None = seed pick / auto).
+    keys_choice: str | None = None
+    drums_choice: str | None = None
+    bass_choice: str | None = None
 
     @field_validator("vocal_mode", mode="before")
     @classmethod
@@ -193,3 +242,4 @@ class BackendStatus(BaseModel):
     volume: float = Field(default=0.8, ge=0.0, le=1.0)
     position_seconds: float = Field(default=0.0, ge=0.0)
     duration_seconds: float = Field(default=0.0, ge=0.0)
+    loop: bool = False

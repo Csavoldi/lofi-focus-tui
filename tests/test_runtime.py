@@ -27,7 +27,7 @@ def test_cli_main_reuses_one_config_for_manager_and_app(monkeypatch):
     seen = {}
 
     class FakeApp:
-        def __init__(self, *, session_manager, config):
+        def __init__(self, *, session_manager, config, ui_state_store=None):
             seen["app_manager"] = session_manager
             seen["app_config"] = config
 
@@ -85,6 +85,9 @@ def test_build_session_manager_wires_configured_runtime(monkeypatch, tmp_path):
         "scheduler_type": "euler",
         "cfg_type": "apg",
         "omega_scale": 10.0,
+        "enable_thinking": True,
+        "model": None,
+        "audio_request_format": "wav32",
     }
     assert manager.chunk_seconds == 240
     assert isinstance(manager.playback.player, NullPlayer)

@@ -1,4 +1,5 @@
 import importlib.util
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from lofi_focus_tui.audio.cache import default_cache_dir, default_output_dir
-from lofi_focus_tui.config import AppConfig, load_config
+from lofi_focus_tui.config import DEFAULT_CONFIG_PATHS, AppConfig, load_config
 from lofi_focus_tui.devices import choose_device
 
 DiagnosticStatus = Literal["ok", "warn", "fail"]
@@ -60,6 +61,16 @@ def run_diagnostics(
 
     if config is not None and config.generation.backend == "ace-step-http":
         checks.append(_check_ace_step_service(config, service_probe or _probe_http_service))
+
+    if config is not None and config.generation.backend in ("ace-step-http", "runpod"):
+        transport_check = _check_plaintext_remote(config)
+        if transport_check is not None:
+            checks.append(transport_check)
+
+    if config is not None:
+        perms_check = _check_config_permissions(config_path, config)
+        if perms_check is not None:
+            checks.append(perms_check)
 
     device = choose_device("auto")
     device_status: DiagnosticStatus = "ok" if device.available else "warn"
@@ -114,6 +125,8 @@ def _check_generation_settings(config: AppConfig) -> DiagnosticCheck:
         f"inference_steps={generation.inference_steps}, "
         f"guidance_scale={generation.guidance_scale}"
     )
+    if not generation.enable_thinking:
+        summary += "; enable_thinking=false (5Hz LM planning disabled)"
     if drifted:
         return DiagnosticCheck(
             "generation settings",
@@ -121,6 +134,13 @@ def _check_generation_settings(config: AppConfig) -> DiagnosticCheck:
             f"{summary} is far from the turbo recommendation "
             f"({_RECOMMENDED_INFERENCE_STEPS} / {_RECOMMENDED_GUIDANCE_SCALE:g}); "
             "generations will be slower with no quality gain — see docs/ace-step.md",
+        )
+    if not generation.enable_thinking:
+        return DiagnosticCheck(
+            "generation settings",
+            "warn",
+            f"{summary} — thinking disabled reduces quality; "
+            "see docs/ace-step.md for details",
         )
     return DiagnosticCheck("generation settings", "ok", summary)
 
@@ -171,6 +191,57 @@ def _probe_http_service(base_url: str) -> bool | str:
     except httpx.HTTPError:
         pass
     return "wrong-service"
+
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _check_plaintext_remote(config: AppConfig) -> DiagnosticCheck | None:
+    parsed = urlparse(config.ace_step_http.base_url)
+    host = (parsed.hostname or "").lower()
+    if not host or host in _LOOPBACK_HOSTS:
+        return None
+    if parsed.scheme == "https":
+        return DiagnosticCheck("transport", "ok", f"TLS enabled for {host}")
+    if parsed.scheme == "http" and (config.ace_step_http.api_key or config.runpod.api_key):
+        return DiagnosticCheck(
+            "transport",
+            "warn",
+            f"Bearer key travels in cleartext to {host} — use TLS or a trusted local proxy",
+        )
+    return None
+
+
+def _check_config_permissions(
+    config_path: Path | None, config: AppConfig
+) -> DiagnosticCheck | None:
+    has_secret = bool(config.ace_step_http.api_key or config.runpod.api_key)
+    if not has_secret:
+        return None
+    resolved = _find_loaded_config_path(config_path)
+    if resolved is None:
+        return None
+    try:
+        mode = stat.S_IMODE(resolved.stat().st_mode)
+    except OSError:
+        return None
+    if mode & 0o077:
+        return DiagnosticCheck(
+            "config permissions",
+            "warn",
+            f"{resolved} has mode {mode:04o} and holds an API key — "
+            f"tighten with `chmod 600 {resolved}`",
+        )
+    return DiagnosticCheck("config permissions", "ok", f"{resolved} ({mode:04o})")
+
+
+def _find_loaded_config_path(config_path: Path | None) -> Path | None:
+    if config_path is not None and config_path.exists():
+        return config_path
+    for candidate in DEFAULT_CONFIG_PATHS:
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def _module_available(module: str) -> bool:

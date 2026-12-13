@@ -30,8 +30,11 @@ def _read_pcm_wav(source: BinaryIO) -> tuple[np.ndarray, int]:
         sample_width = wav.getsampwidth()
         frames = wav.readframes(wav.getnframes())
     audio = _decode_pcm_frames(frames, sample_width)
-    if channels > 1 and audio.size:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+    if channels > 1:
+        if audio.size:
+            audio = audio.reshape(-1, channels)
+        else:
+            audio = np.empty((0, channels), dtype=np.float32)
     return audio.astype(np.float32, copy=False), sample_rate
 
 
@@ -69,6 +72,4 @@ def _read_with_soundfile(
         ) from original_error or exc
     audio, sample_rate = sf.read(source, dtype="float32", always_2d=False)
     samples = np.asarray(audio, dtype=np.float32)
-    if samples.ndim > 1:
-        samples = samples.mean(axis=1)
     return samples, int(sample_rate)
