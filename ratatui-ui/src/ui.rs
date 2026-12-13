@@ -58,6 +58,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_too_small(frame, area);
         return;
     }
+    if let Some(bg) = app.palette.bg {
+        let backdrop = Block::new().style(Style::new().bg(bg));
+        frame.render_widget(backdrop, area);
+    }
     render_base(frame, app, area);
     if app.modal != Modal::None {
         render_modal(frame, app, area);
@@ -1023,20 +1027,12 @@ fn render_transport_strip(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut col = area.x;
     let right_edge = area.x + area.width;
 
-    let (pos_s, dur_s) = if app.status.duration_seconds > 0.0 {
-        (
-            clock(app.display_position()),
-            clock(app.status.duration_seconds),
-        )
-    } else {
-        ("--:--".to_string(), "--:--".to_string())
-    };
-    spans.push(Span::styled(format!(" {pos_s} "), segment_style(palette)));
-    col += pos_s.chars().count() as u16 + 2;
-    spans.push(Span::styled(" / ", Style::new().fg(palette.label)));
-    col += 3;
-    spans.push(Span::styled(format!(" {dur_s} "), segment_style(palette)));
-    col += dur_s.chars().count() as u16 + 2;
+    let clock_line =
+        segmented_time_line(app.display_position(), app.status.duration_seconds, palette);
+    for span in clock_line.spans.iter() {
+        col += span.content.chars().count() as u16;
+        spans.push(span.clone());
+    }
     spans.push(Span::styled("   ", Style::new()));
     col += 3;
 
@@ -1845,5 +1841,32 @@ mod tests {
                 "missing hit target for {action:?}"
             );
         }
+    }
+
+    fn render_buffer(app: &mut App) -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn skin_background_paints_the_terminal() {
+        let mut app = crate::app::tests::test_app();
+        app.palette.bg = Some(ratatui::style::Color::Rgb(9, 8, 7));
+        let buf = render_buffer(&mut app);
+        assert!(
+            buf.content()
+                .iter()
+                .any(|cell| cell.bg == ratatui::style::Color::Rgb(9, 8, 7)),
+            "skin bg never reached the buffer"
+        );
+        // no skin bg → nothing paints that color
+        let mut plain = crate::app::tests::test_app();
+        let buf2 = render_buffer(&mut plain);
+        assert!(!buf2
+            .content()
+            .iter()
+            .any(|cell| cell.bg == ratatui::style::Color::Rgb(9, 8, 7)));
     }
 }
