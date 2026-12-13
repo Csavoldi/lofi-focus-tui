@@ -2,7 +2,7 @@
 
 use ratatui::style::Color;
 
-use crate::api::ThemeSpec;
+use crate::api::{SkinPaletteSpec, ThemeSpec, VisSpec};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -13,6 +13,10 @@ pub struct Palette {
     pub info: Color,
     pub ok: Color,
     pub error: Color,
+    /// Skin-provided backgrounds; ``None`` lets the terminal default show.
+    pub bg: Option<Color>,
+    pub panel_bg: Option<Color>,
+    pub selected_bg: Option<Color>,
 }
 
 impl Palette {
@@ -25,6 +29,25 @@ impl Palette {
             info: parse_color(&spec.info),
             ok: parse_color(&spec.ok),
             error: parse_color(&spec.error),
+            bg: None,
+            panel_bg: None,
+            selected_bg: None,
+        }
+    }
+
+    /// Full palette from a `/skins` entry (built-in theme or .wsz skin).
+    pub fn from_skin(spec: &SkinPaletteSpec) -> Self {
+        Self {
+            label: parse_color(&spec.label),
+            value: parse_color(&spec.value),
+            desc: parse_color(&spec.desc),
+            accent: parse_color(&spec.accent),
+            info: parse_color(&spec.info),
+            ok: parse_color(&spec.ok),
+            error: parse_color(&spec.error),
+            bg: optional_color(&spec.bg),
+            panel_bg: optional_color(&spec.panel_bg),
+            selected_bg: optional_color(&spec.selected_bg),
         }
     }
 
@@ -38,6 +61,9 @@ impl Palette {
             info: Color::Cyan,
             ok: Color::Green,
             error: Color::Red,
+            bg: None,
+            panel_bg: None,
+            selected_bg: None,
         }
     }
 
@@ -49,6 +75,73 @@ impl Palette {
             "error" => self.error,
             _ => self.label,
         }
+    }
+}
+
+/// Visualizer palette from a `/skins` `vis` block: dark panel, a 16-stop
+/// bottom-to-top spectrum ramp, 5 oscilloscope colors, and the peak-hold cap.
+#[derive(Debug, Clone, Copy)]
+pub struct VisPalette {
+    pub bg: Color,
+    pub spectrum: [Color; 16],
+    pub scope: [Color; 5],
+    pub peak: Color,
+}
+
+/// Oscilloscope fallback colors, mirroring the Python parser's defaults.
+const CLASSIC_SCOPE: [(u8, u8, u8); 5] = [
+    (0, 255, 0),
+    (0, 224, 64),
+    (0, 192, 128),
+    (0, 160, 192),
+    (0, 128, 255),
+];
+
+/// Classic spectrum stop ``index`` (0 = bottom): a linear green-to-red ramp.
+/// 255/15 = 17 exactly, so the ramp needs no rounding.
+fn classic_stop(index: usize) -> Color {
+    Color::Rgb((17 * index) as u8, (17 * (15 - index)) as u8, 0)
+}
+
+impl VisPalette {
+    pub fn from_spec(spec: &VisSpec) -> Self {
+        Self {
+            bg: parse_color(&spec.bg),
+            spectrum: std::array::from_fn(|index| match spec.spectrum.get(index) {
+                Some(hex) => parse_color(hex),
+                None => classic_stop(index),
+            }),
+            scope: std::array::from_fn(|index| {
+                let (r, g, b) = CLASSIC_SCOPE[index];
+                match spec.scope.get(index) {
+                    Some(hex) => parse_color(hex),
+                    None => Color::Rgb(r, g, b),
+                }
+            }),
+            peak: parse_color(&spec.peak),
+        }
+    }
+
+    /// Neutral fallback used when the daemon serves no skin payload.
+    pub fn fallback() -> Self {
+        Self {
+            bg: Color::Rgb(0x12, 0x12, 0x18),
+            spectrum: std::array::from_fn(classic_stop),
+            scope: std::array::from_fn(|index| {
+                let (r, g, b) = CLASSIC_SCOPE[index];
+                Color::Rgb(r, g, b)
+            }),
+            peak: Color::White,
+        }
+    }
+}
+
+/// Parses an optional background; absent or empty stays ``None`` so the
+/// terminal's own background shows through.
+fn optional_color(spec: &Option<String>) -> Option<Color> {
+    match spec.as_deref() {
+        Some(text) if !text.trim().is_empty() => Some(parse_color(text)),
+        _ => None,
     }
 }
 
@@ -98,5 +191,77 @@ mod tests {
         assert_eq!(palette.state_color("paused"), palette.accent);
         assert_eq!(palette.state_color("error"), palette.error);
         assert_eq!(palette.state_color("idle"), palette.label);
+    }
+
+    #[test]
+    fn palette_from_skin_maps_backgrounds() {
+        let spec: SkinPaletteSpec = serde_json::from_str(
+            r##"{"name":"neon","description":"d","label":"dim","value":"#ffffff",
+                "desc":"#cccccc","accent":"#00ff00","info":"#7fa8d7","ok":"#86b57f",
+                "error":"#d46a6a","bg":"#101010","panel_bg":"#181820","selected_bg":"#202030"}"##,
+        )
+        .unwrap();
+        let palette = Palette::from_skin(&spec);
+        assert_eq!(palette.value, Color::Rgb(255, 255, 255));
+        assert_eq!(palette.accent, Color::Rgb(0, 255, 0));
+        assert_eq!(palette.bg, Some(Color::Rgb(0x10, 0x10, 0x10)));
+        assert_eq!(palette.panel_bg, Some(Color::Rgb(0x18, 0x18, 0x20)));
+        assert_eq!(palette.selected_bg, Some(Color::Rgb(0x20, 0x20, 0x30)));
+    }
+
+    #[test]
+    fn palette_from_spec_leaves_backgrounds_unset() {
+        let spec: ThemeSpec = serde_json::from_str(
+            r##"{"name":"city_pop","description":"d","label":"dim","value":"#e8e2d2",
+                "desc":"#8f8a80","accent":"#d4a25c","info":"#7fa8d7","ok":"#86b57f",
+                "error":"#d46a6a"}"##,
+        )
+        .unwrap();
+        let palette = Palette::from_spec(&spec);
+        assert_eq!(palette.bg, None);
+        assert_eq!(palette.panel_bg, None);
+        assert_eq!(palette.selected_bg, None);
+    }
+
+    #[test]
+    fn vis_palette_parses_and_pads_short_ramps() {
+        let spec: VisSpec = serde_json::from_value(serde_json::json!({
+            "bg": "#121218",
+            "peak": "#e8e2d2",
+            "spectrum": ["#0a141e", "#1e2832"],
+            "scope": ["#112233"],
+        }))
+        .unwrap();
+        let vis = VisPalette::from_spec(&spec);
+        assert_eq!(vis.bg, Color::Rgb(0x12, 0x12, 0x18));
+        assert_eq!(vis.peak, Color::Rgb(0xe8, 0xe2, 0xd2));
+        // Stops present in the payload win over the classic ramps.
+        assert_eq!(vis.spectrum[0], Color::Rgb(10, 20, 30));
+        assert_eq!(vis.spectrum[1], Color::Rgb(30, 40, 50));
+        // Missing stops fall back to the classic green-to-red ramp.
+        assert_eq!(vis.spectrum[2], Color::Rgb(34, 221, 0));
+        assert_eq!(vis.spectrum[15], Color::Rgb(255, 0, 0));
+        assert_eq!(vis.scope[0], Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(vis.scope[1], Color::Rgb(0, 224, 64));
+        assert_eq!(vis.scope[2], Color::Rgb(0, 192, 128));
+    }
+
+    #[test]
+    fn vis_palette_fallback_mirrors_builtin_defaults() {
+        let vis = VisPalette::fallback();
+        assert_eq!(vis.bg, Color::Rgb(0x12, 0x12, 0x18));
+        assert_eq!(vis.spectrum[0], Color::Rgb(0, 255, 0));
+        assert_eq!(vis.spectrum[15], Color::Rgb(255, 0, 0));
+        assert_eq!(
+            vis.scope,
+            [
+                Color::Rgb(0, 255, 0),
+                Color::Rgb(0, 224, 64),
+                Color::Rgb(0, 192, 128),
+                Color::Rgb(0, 160, 192),
+                Color::Rgb(0, 128, 255),
+            ]
+        );
+        assert_eq!(vis.peak, Color::White);
     }
 }

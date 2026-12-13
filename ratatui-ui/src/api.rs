@@ -102,6 +102,48 @@ pub struct OptionsPayload {
     pub default_theme: String,
 }
 
+/// Palette block of a `/skins` entry — the full wire shape including the
+/// optional skin-provided backgrounds.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SkinPaletteSpec {
+    pub name: String,
+    pub description: String,
+    pub label: String,
+    pub value: String,
+    pub desc: String,
+    pub accent: String,
+    pub info: String,
+    pub ok: String,
+    pub error: String,
+    pub bg: Option<String>,
+    pub panel_bg: Option<String>,
+    pub selected_bg: Option<String>,
+}
+
+/// Visualizer block of a `/skins` entry: panel background, peak cap, ramps.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct VisSpec {
+    pub bg: String,
+    pub peak: String,
+    pub spectrum: Vec<String>,
+    pub scope: Vec<String>,
+}
+
+/// One selectable skin from `GET /skins`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SkinEntry {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub wsz_path: Option<String>,
+    pub palette: SkinPaletteSpec,
+    pub vis: VisSpec,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct Record {
@@ -224,6 +266,40 @@ impl Api {
 
     pub fn options(&self) -> Result<OptionsPayload, String> {
         Self::parse(self.get_value("/options")?, "options")
+    }
+
+    /// Available skins plus the active skin id.
+    #[allow(dead_code)] // wired into Modal::Skins by the skins UI task
+    pub fn skins(&self) -> Result<(Vec<SkinEntry>, String), String> {
+        let value = self.get_value("/skins")?;
+        Self::check_ok(&value)?;
+        let skins: Vec<SkinEntry> = serde_json::from_value(
+            value
+                .get("skins")
+                .cloned()
+                .ok_or_else(|| "response is missing `skins`".to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let active_skin_id = value
+            .get("active_skin_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok((skins, active_skin_id))
+    }
+
+    /// Persist ``skin_id`` as the active skin; returns the resolved entry.
+    #[allow(dead_code)] // wired into Modal::Skins by the skins UI task
+    pub fn select_skin(&self, skin_id: &str) -> Result<SkinEntry, String> {
+        let value = self.post_value("/skins/select", &json!({"skin_id": skin_id}))?;
+        Self::parse(value, "skin")
+    }
+
+    /// Archive a user-supplied .wsz file; returns the new entry.
+    #[allow(dead_code)] // wired into the Skins modal import flow
+    pub fn import_skin(&self, path: &str) -> Result<SkinEntry, String> {
+        let value = self.post_value("/skins/import", &json!({"path": path}))?;
+        Self::parse(value, "skin")
     }
 
     pub fn history(&self, limit: u32) -> Result<Vec<Record>, String> {
@@ -370,5 +446,36 @@ mod tests {
     fn api_base_trailing_slash_trimmed() {
         let api = Api::new("http://127.0.0.1:8791/");
         assert_eq!(api.url("/health"), "http://127.0.0.1:8791/health");
+    }
+
+    #[test]
+    fn skin_entry_deserializes_handoff_payload() {
+        let entry: SkinEntry = serde_json::from_str(
+            r##"{"id":"builtin:city_pop","name":"city_pop","source":"builtin","wsz_path":null,
+                "palette":{"name":"city_pop","description":"warm amber","label":"dim",
+                           "value":"#e8e2d2","desc":"#8f8a80","accent":"#d4a25c",
+                           "info":"#7fa8d7","ok":"#86b57f","error":"#d46a6a",
+                           "bg":null,"panel_bg":null,"selected_bg":null},
+                "vis":{"bg":"#121218","peak":"#e8e2d2",
+                       "spectrum":["#00ff00","#ff0000"],"scope":["#00ff00","#00e040"]}}"##,
+        )
+        .unwrap();
+        assert_eq!(entry.id, "builtin:city_pop");
+        assert_eq!(entry.source, "builtin");
+        assert_eq!(entry.wsz_path, None);
+        assert_eq!(entry.palette.value, "#e8e2d2");
+        assert_eq!(entry.palette.accent, "#d4a25c");
+        assert_eq!(entry.palette.bg, None);
+        assert_eq!(entry.vis.spectrum.len(), 2);
+        assert!(entry.warnings.is_empty());
+    }
+
+    #[test]
+    fn skin_entry_tolerates_missing_fields() {
+        let entry: SkinEntry = serde_json::from_str(r#"{"id":"wsz:abc123"}"#).unwrap();
+        assert_eq!(entry.name, "");
+        assert_eq!(entry.palette.accent, "");
+        assert!(entry.vis.spectrum.is_empty());
+        assert!(entry.warnings.is_empty());
     }
 }
