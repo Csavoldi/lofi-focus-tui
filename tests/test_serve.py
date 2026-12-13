@@ -110,6 +110,16 @@ def test_options_catalog_matches_python_sources(daemon):
     assert vibe_values[0] == "auto"
     assert len(vibe_values) == 10
     assert "rainy_melancholy" in vibe_values
+    master_values = [item["value"] for item in options["master"]]
+    assert master_values == [
+        "auto",
+        "studio",
+        "warm_tape",
+        "lofi_vinyl",
+        "punchy",
+        "clean",
+        "off",
+    ]
     assert options["default_theme"] == "city_pop"
     city = next(theme for theme in options["themes"] if theme["name"] == "city_pop")
     assert city["accent"] == "#d4a25c"
@@ -178,6 +188,21 @@ def test_start_accepts_vibe_and_invalid_vibe_rejected(daemon):
     body = json.loads(excinfo.value.read())
     assert body["ok"] is False
     assert "vibe" in body["error"].lower()
+
+
+def test_start_accepts_master_profile_and_rejects_invalid(daemon):
+    base, _ = daemon
+    res = post(base, "/session/start", start_payload(master_profile="warm_tape"))
+    assert res["ok"] is True
+    wait_state(base, {"playing"})
+    post(base, "/session/stop")
+
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/session/start", start_payload(master_profile="not_a_master"))
+    assert excinfo.value.code == 400
+    body = json.loads(excinfo.value.read())
+    assert body["ok"] is False
+    assert "master" in body["error"].lower()
 
 
 def test_export_writes_files(daemon, tmp_path):

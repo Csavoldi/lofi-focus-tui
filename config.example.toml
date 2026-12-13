@@ -31,6 +31,18 @@ checkpoint_path = ""
 volume = 0.8
 fade_seconds = 1.5
 
+[mastering]
+# Post-generation studio mastering applied to live playback and saved WAVs.
+# Profile: "auto" (matches active preset/texture), "studio", "warm_tape",
+# "lofi_vinyl", "punchy", "clean", or "off".
+enabled = true
+profile = "auto"
+# DSP backend: "auto" prefers optional `pedalboard` (C++/JUCE) and falls
+# back to pure NumPy when `pedalboard` is not installed.
+backend = "auto"
+target_lufs = -14.0
+true_peak_db = -1.0
+
 [quality]
 # Post-generation producer loop: "audiobox" scores every finished session
 # through AudioBox Aesthetics (optional extra; installed into the venv) and

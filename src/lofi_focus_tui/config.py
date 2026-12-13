@@ -73,6 +73,22 @@ class QualityConfig(BaseModel):
     max_refinement_attempts: int = Field(default=2, ge=1, le=4)
 
 
+class MasteringConfig(BaseModel):
+    enabled: bool = True
+    profile: Literal[
+        "auto",
+        "studio",
+        "warm_tape",
+        "lofi_vinyl",
+        "punchy",
+        "clean",
+        "off",
+    ] = "auto"
+    backend: Literal["auto", "pedalboard", "numpy"] = "auto"
+    target_lufs: float = Field(default=-14.0, ge=-24.0, le=-6.0)
+    true_peak_db: float = Field(default=-1.0, ge=-6.0, le=-0.1)
+
+
 class AppConfig(BaseModel):
     theme: str = "city_pop"
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
@@ -80,6 +96,7 @@ class AppConfig(BaseModel):
     ace_step_http: AceStepHttpConfig = Field(default_factory=AceStepHttpConfig)
     runpod: RunPodConfig = Field(default_factory=RunPodConfig)
     quality: QualityConfig = Field(default_factory=QualityConfig)
+    mastering: MasteringConfig = Field(default_factory=MasteringConfig)
 
 
 DEFAULT_CONFIG_PATHS = [

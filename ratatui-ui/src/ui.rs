@@ -17,7 +17,7 @@ use crate::theme::Palette;
 const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-const KEYBAR_SETUP: [(&str, &str); 11] = [
+const KEYBAR_SETUP: [(&str, &str); 12] = [
     ("s", "start"),
     ("space", "pause"),
     ("x", "stop"),
@@ -29,6 +29,7 @@ const KEYBAR_SETUP: [(&str, &str); 11] = [
     ("3", "energy"),
     ("4", "style"),
     ("5", "vibe"),
+    ("6", "master"),
 ];
 
 const KEYBAR_PLAYBACK: [(&str, &str); 14] = [
@@ -597,13 +598,14 @@ fn render_session(frame: &mut Frame, app: &mut App, area: Rect) {
         description: String,
     }
 
-    let mut specs: Vec<RowSpec> = Vec::with_capacity(9);
+    let mut specs: Vec<RowSpec> = Vec::with_capacity(10);
     for (field, label, item_idx, items) in [
         (SettingField::Focus, "focus", app.sel.focus, &app.options.focus),
         (SettingField::Preset, "preset", app.sel.preset, &app.options.preset),
         (SettingField::Energy, "energy", app.sel.energy, &app.options.energy),
         (SettingField::Style, "style", app.sel.style, &app.options.style),
         (SettingField::Vibe, "vibe", app.sel.vibe, &app.options.vibe),
+        (SettingField::Master, "master", app.sel.master, &app.options.master),
     ] {
         specs.push(RowSpec {
             field,
@@ -1120,6 +1122,11 @@ fn guide_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     section("vibe (5 cycles)", &mut lines);
     for option in &app.options.vibe {
+        item(&option.value, &option.description, &mut lines);
+    }
+    lines.push(Line::from(""));
+    section("mastering (6 cycles)", &mut lines);
+    for option in &app.options.master {
         item(&option.value, &option.description, &mut lines);
     }
     lines.push(Line::from(""));

@@ -51,6 +51,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pydantic import ValidationError
 
+from lofi_focus_tui.audio.mastering import MASTERING_OPTION_DESCRIPTIONS
 from lofi_focus_tui.audio.player import inactive_meter
 from lofi_focus_tui.config import load_config
 from lofi_focus_tui.domain import SessionRequest
@@ -105,6 +106,10 @@ def options_payload() -> dict[str, Any]:
         "vibe": [
             {"value": option.value.value, "description": option.description}
             for option in VIBE_OPTIONS.values()
+        ],
+        "master": [
+            {"value": name, "description": desc}
+            for name, desc in MASTERING_OPTION_DESCRIPTIONS.items()
         ],
         "durations": list(DURATIONS),
         "themes": [

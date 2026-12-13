@@ -83,7 +83,11 @@ class OutputManager:
             raise ValueError(f"bit_depth must be 16 or 24, got {bit_depth}")
         path = directory / filename
         audio = np.asarray(result.audio, dtype=np.float32)
-        if master:
+        already_mastered = (
+            isinstance(result.metadata, dict)
+            and isinstance(result.metadata.get("mastering"), dict)
+        )
+        if master and not already_mastered:
             audio = master_audio(
                 audio,
                 result.sample_rate,

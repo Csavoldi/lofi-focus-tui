@@ -118,6 +118,7 @@ pub enum SettingField {
     Energy,
     Style,
     Vibe,
+    Master,
     Duration,
     Prompt,
     VocalMode,
@@ -158,6 +159,7 @@ pub struct Selection {
     pub energy: usize,
     pub style: usize,
     pub vibe: usize,
+    pub master: usize,
 }
 
 pub struct App {
@@ -252,6 +254,7 @@ impl App {
         self.sel.energy = index_of_items(&self.options.energy, "steady");
         self.sel.style = index_of_items(&self.options.style, "lofi, neo_soul");
         self.sel.vibe = index_of_items(&self.options.vibe, "auto");
+        self.sel.master = index_of_items(&self.options.master, "auto");
     }
 
     pub fn now(&self) -> f64 {
@@ -313,6 +316,10 @@ impl App {
             }
             SettingField::Vibe => {
                 self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, delta);
+            }
+            SettingField::Master => {
+                self.sel.master =
+                    Self::cycle_idx(self.options.master.len(), self.sel.master, delta);
             }
             SettingField::Duration => {
                 self.sel.duration =
@@ -491,6 +498,12 @@ impl App {
                 .map(|item| item.value.clone())
                 .unwrap_or_default()
         };
+        let master = pick(&self.options.master, self.sel.master);
+        let master_value = if master.is_empty() {
+            Value::Null
+        } else {
+            Value::String(master)
+        };
         json!({
             "focus": pick(&self.options.focus, self.sel.focus),
             "preset": pick(&self.options.preset, self.sel.preset),
@@ -505,6 +518,7 @@ impl App {
             "prompt": self.prompt,
             "vocal_mode": self.vocal_mode.as_str(),
             "vibe": pick(&self.options.vibe, self.sel.vibe),
+            "master_profile": master_value,
             "device_preference": "auto",
         })
     }
@@ -567,6 +581,7 @@ impl App {
             KeyCode::Char('3') => self.sel.energy = Self::cycle_idx(self.options.energy.len(), self.sel.energy, 1),
             KeyCode::Char('4') => self.sel.style = Self::cycle_idx(self.options.style.len(), self.sel.style, 1),
             KeyCode::Char('5') => self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, 1),
+            KeyCode::Char('6') => self.sel.master = Self::cycle_idx(self.options.master.len(), self.sel.master, 1),
             KeyCode::Char('t') => self.cycle_theme(),
             KeyCode::Char('w') => {
                 self.viz_mode = self.viz_mode.toggle();
@@ -1007,6 +1022,11 @@ impl App {
         if let Some(value) = request.get("vibe").and_then(Value::as_str) {
             set_idx(&mut self.sel.vibe, &self.options.vibe, value);
         }
+        if let Some(value) = request.get("master_profile").and_then(Value::as_str) {
+            set_idx(&mut self.sel.master, &self.options.master, value);
+        } else if request.get("master_profile").is_some_and(Value::is_null) {
+            self.sel.master = index_of_items(&self.options.master, "auto");
+        }
         if let Some(prompt) = request.get("prompt").and_then(Value::as_str) {
             self.prompt = prompt.to_string();
         }
@@ -1070,6 +1090,11 @@ mod tests {
                 {"value": "rainy_melancholy", "description": "overcast window rain"},
                 {"value": "midnight_flow", "description": "nocturnal groove"}
             ],
+            "master": [
+                {"value": "auto", "description": "match preset automatically"},
+                {"value": "studio", "description": "balanced clarity"},
+                {"value": "warm_tape", "description": "analog tape warmth"}
+            ],
             "durations": [5, 25, 30, 45, 60, 90],
             "themes": [{
                 "name": "city_pop", "description": "neon dusk", "label": "dim", "value": "#e8dcc8",
@@ -1099,6 +1124,7 @@ mod tests {
         assert_eq!(app.options.style[app.sel.style].value, "lofi, neo_soul");
         assert_eq!(app.vocal_mode, VocalMode::Instrumental);
         assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+        assert_eq!(app.options.master[app.sel.master].value, "auto");
     }
 
     #[test]
@@ -1133,6 +1159,7 @@ mod tests {
         assert_eq!(payload["duration_minutes"], 30);
         assert_eq!(payload["energy"], "steady");
         assert_eq!(payload["vibe"], "auto");
+        assert_eq!(payload["master_profile"], "auto");
         assert_eq!(payload["style_tags"], json!(["lofi", "neo_soul"]));
         assert_eq!(payload["avoid_tags"], json!(["vocals"]));
         assert_eq!(payload["vocal_mode"], "instrumental");
@@ -1223,7 +1250,7 @@ mod tests {
         let request = json!({
             "focus": "coding", "preset": "neo_soul", "duration_minutes": 45,
             "energy": "low", "style_tags": ["jazz"], "prompt": "custom",
-            "vocal_mode": "vocals", "vibe": "midnight_flow"
+            "vocal_mode": "vocals", "vibe": "midnight_flow", "master_profile": "warm_tape"
         });
         app.apply_rerun_request(&request);
         assert_eq!(app.options.focus[app.sel.focus].value, "coding");
@@ -1234,6 +1261,7 @@ mod tests {
         assert_eq!(app.prompt, "custom");
         assert_eq!(app.vocal_mode, VocalMode::Vocals);
         assert_eq!(app.options.vibe[app.sel.vibe].value, "midnight_flow");
+        assert_eq!(app.options.master[app.sel.master].value, "warm_tape");
     }
 
     #[test]
@@ -1257,6 +1285,25 @@ mod tests {
         assert_eq!(app.options.vibe[app.sel.vibe].value, "midnight_flow");
         app.on_key(key(KeyCode::Char('5')), &tx);
         assert_eq!(app.options.vibe[app.sel.vibe].value, "auto");
+    }
+
+    #[test]
+    fn key_6_and_mouse_cycle_master_profile() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert_eq!(app.options.master[app.sel.master].value, "auto");
+        app.on_key(key(KeyCode::Char('6')), &tx);
+        assert_eq!(app.options.master[app.sel.master].value, "studio");
+        assert_eq!(app.start_payload()["master_profile"], "studio");
+        app.on_key(key(KeyCode::Char('6')), &tx);
+        assert_eq!(app.options.master[app.sel.master].value, "warm_tape");
+
+        render_for_test(&mut app);
+        let (mx, my) = region_center(&app, ClickTarget::Setting(SettingField::Master));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), mx, my), &tx);
+        assert_eq!(app.options.master[app.sel.master].value, "auto");
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollDown, mx, my), &tx);
+        assert_eq!(app.options.master[app.sel.master].value, "studio");
     }
 
     #[test]

@@ -54,6 +54,8 @@ class SessionRequest(BaseModel):
     keys_choice: str | None = None
     drums_choice: str | None = None
     bass_choice: str | None = None
+    # Mastering profile override (None = use MasteringConfig default / auto).
+    master_profile: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -131,6 +133,20 @@ class SessionRequest(BaseModel):
         if value not in TEXTURE_OPTIONS:
             raise ValueError(f"Unknown texture: {value}")
         return value
+
+    @field_validator("master_profile", mode="before")
+    @classmethod
+    def normalize_master_profile(cls, value):
+        from lofi_focus_tui.audio.mastering import VALID_MASTERING_PROFILES
+
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().lower()
+        if normalized not in VALID_MASTERING_PROFILES:
+            raise ValueError(f"Unknown master profile: {value}")
+        return normalized
 
 
 

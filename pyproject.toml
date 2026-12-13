@@ -27,6 +27,9 @@ playback = [
 runpod = [
   "runpod>=1.7",
 ]
+master = [
+  "pedalboard>=0.9",
+]
 
 [project.scripts]
 lofi = "lofi_focus_tui.cli:main"

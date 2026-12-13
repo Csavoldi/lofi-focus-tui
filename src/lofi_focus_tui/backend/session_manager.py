@@ -15,6 +15,11 @@ from lofi_focus_tui.audio.continuity import (
     analyze_chunk,
     continuation_notes,
 )
+from lofi_focus_tui.audio.mastering import (
+    VALID_MASTERING_PROFILES,
+    master_session_audio,
+    resolve_mastering_profile,
+)
 from lofi_focus_tui.audio.normalization import crossfade, ensure_stereo, trim_edge_silence
 from lofi_focus_tui.audio.output import OutputManager
 from lofi_focus_tui.audio.playback import PlaybackManager
@@ -22,6 +27,7 @@ from lofi_focus_tui.audio.player import inactive_meter
 from lofi_focus_tui.audio.wav import read_wav_file
 from lofi_focus_tui.backend.tasks import GenerationTask
 from lofi_focus_tui.composition import create_blueprint, create_chunk_blueprint
+from lofi_focus_tui.config import MasteringConfig
 from lofi_focus_tui.devices import choose_device
 from lofi_focus_tui.domain import (
     BackendState,
@@ -73,6 +79,7 @@ class SessionManager:
         quality_analyzer: AudioboxAnalyzer | None = None,
         refinement_path: Path | None = None,
         refinement_policy: RefinementPolicy | None = None,
+        mastering_config: MasteringConfig | None = None,
     ) -> None:
         self.model = model
         self.generation_defaults = generation_defaults
@@ -86,6 +93,7 @@ class SessionManager:
         self.quality_analyzer = quality_analyzer
         self.refinement_path = refinement_path
         self.refinement_policy = refinement_policy
+        self.mastering_config = mastering_config or MasteringConfig()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lofi-generation")
         self._lock = Lock()
         self._futures_lock = Lock()
@@ -651,6 +659,14 @@ class SessionManager:
                     result,
                 )
                 self._last_refinement_log = refinement_log
+                result = self._master_session_result(
+                    task,
+                    request,
+                    plan,
+                    result,
+                    len(chunk_durations),
+                    device_backend,
+                )
                 self._complete_task_success(
                     task,
                     request,
@@ -691,6 +707,51 @@ class SessionManager:
                 should_finalize = self._closed and self._running_tasks == 0
             if should_finalize:
                 self._finalize_resources()
+
+    def _master_session_result(
+        self,
+        task: GenerationTask,
+        request: SessionRequest,
+        plan,
+        result: GenerationResult,
+        chunk_count: int,
+        device_backend: str,
+    ) -> GenerationResult:
+        """Apply post-generation studio mastering before playback and disk export."""
+        self._raise_if_cancelled(task)
+        config = self.mastering_config
+        requested_profile = (
+            request.master_profile
+            if request.master_profile is not None
+            else (config.profile if config.enabled else "off")
+        )
+        resolved_profile = resolve_mastering_profile(
+            requested_profile,
+            preset=plan.preset,
+            texture=plan.texture,
+        )
+        if resolved_profile != "off" and result.sample_rate >= 8000:
+            self._update_task_status(
+                task,
+                state=BackendState.GENERATING,
+                message=f"mastering audio ({resolved_profile})",
+                progress=0.96,
+                device_backend=device_backend,
+                chunk_index=chunk_count,
+                chunk_count=chunk_count,
+            )
+        mastered_audio, report = master_session_audio(
+            result.audio,
+            result.sample_rate,
+            profile=requested_profile,
+            preset=plan.preset,
+            texture=plan.texture,
+            backend=config.backend,
+            target_lufs=config.target_lufs,
+            true_peak_db=config.true_peak_db,
+        )
+        updated_metadata = {**dict(result.metadata), "mastering": report.to_dict()}
+        return replace(result, audio=mastered_audio, metadata=updated_metadata)
 
     def _refine_until_accepted(
         self,
@@ -1488,6 +1549,11 @@ class SessionManager:
             "duration_seconds": duration_seconds,
             "actual_duration_seconds": result.duration_seconds,
             "generation": result.metadata,
+            "mastering": (
+                result.metadata.get("mastering")
+                if isinstance(result.metadata, dict)
+                else None
+            ),
         }
         if not self._is_active_task(task):
             self._cleanup_output_artifacts(audio_path, metadata_path)
@@ -1679,6 +1745,12 @@ class SessionManager:
             drums_choice = None
         if bass_choice is not None and bass_choice not in _variant_pool(preset, "bass_behavior"):
             bass_choice = None
+        master_profile = None
+        saved_master = saved.get("master_profile")
+        if isinstance(saved_master, str):
+            normalized_master = saved_master.strip().lower()
+            if normalized_master in VALID_MASTERING_PROFILES:
+                master_profile = normalized_master
 
         return SessionRequest(
             focus=focus,
@@ -1694,6 +1766,7 @@ class SessionManager:
             keys_choice=keys_choice,
             drums_choice=drums_choice,
             bass_choice=bass_choice,
+            master_profile=master_profile,
         )
 
     def _recent_session_labels(self) -> list[str]:

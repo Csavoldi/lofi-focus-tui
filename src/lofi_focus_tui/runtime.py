@@ -88,4 +88,5 @@ def build_session_manager(config: AppConfig) -> SessionManager:
         quality_analyzer=build_quality_analyzer(config),
         refinement_path=default_refinement_path(),
         refinement_policy=build_refinement_policy(config),
+        mastering_config=config.mastering,
     )

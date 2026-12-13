@@ -95,6 +95,8 @@ pub struct OptionsPayload {
     pub style: Vec<OptionItem>,
     #[serde(default)]
     pub vibe: Vec<OptionItem>,
+    #[serde(default)]
+    pub master: Vec<OptionItem>,
     pub durations: Vec<i32>,
     pub themes: Vec<ThemeSpec>,
     pub default_theme: String,
