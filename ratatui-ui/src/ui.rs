@@ -113,8 +113,9 @@ fn inner_rect(area: Rect) -> Rect {
 
 // ---------------------------------------------------------------- header
 
-fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
+    let skin_name = app.active_skin_name();
     let left = Paragraph::new(Line::from(vec![
         Span::styled(
             "♫ LOFI FOCUS",
@@ -123,11 +124,19 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {}", app.theme_name()),
+            format!("  {skin_name}"),
             Style::new().fg(palette.desc),
         ),
     ]));
     frame.render_widget(left, area);
+    if area.width > 14 {
+        let name_w = (area.width - 14).min(skin_name.chars().count() as u16);
+        push_hit(
+            &mut app.hit_map,
+            Rect::new(area.x + 14, area.y, name_w.max(1), 1),
+            ClickTarget::OpenSkins,
+        );
+    }
 
     let generating = app.status.is_generating();
     let bg_generating = app.status.is_background_generating();
@@ -1014,6 +1023,15 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             export_lines(app),
             "enter exports · esc cancels".to_string(),
         ),
+        Modal::Skins { idx, scroll } => {
+            let lines = skin_lines(app, idx);
+            let visible = window(&lines, scroll, area.height as usize);
+            (
+                "skins".to_string(),
+                visible,
+                "↑/↓ browse · enter applies · i imports a .wsz path · esc closes".to_string(),
+            )
+        }
         Modal::None => return,
     };
 
@@ -1074,6 +1092,23 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                             height: 1,
                         },
                         ClickTarget::ModalRerunDuration(minutes),
+                    );
+                }
+            }
+        }
+        Modal::Skins { scroll, .. } => {
+            if !app.skin_importing {
+                let visible_count = app.skins.len().min(body_height);
+                for row in 0..visible_count {
+                    push_hit(
+                        &mut app.hit_map,
+                        Rect {
+                            x: inner.x,
+                            y: inner.y + row as u16,
+                            width: inner.width,
+                            height: 1,
+                        },
+                        ClickTarget::ModalSkinRow(scroll + row),
                     );
                 }
             }
@@ -1258,6 +1293,65 @@ fn duration_picker_lines(app: &App, record: usize, extend: bool) -> Vec<Line<'st
         ]));
     }
     lines
+}
+
+fn skin_lines(app: &App, idx: usize) -> Vec<Line<'static>> {
+    let palette = app.palette;
+    if app.skin_importing {
+        let mut spans = vec![Span::styled("> ", Style::new().fg(palette.accent))];
+        spans.extend(input_spans(&app.skin_import_draft, app.skin_import_cursor, palette));
+        return vec![
+            Line::from(spans),
+            Line::from(Span::styled(
+                "type the full path to a .wsz file, then enter",
+                Style::new().fg(palette.desc),
+            )),
+        ];
+    }
+    if app.skins.is_empty() {
+        return vec![Line::from(Span::styled(
+            "no skins yet — press i to import a .wsz",
+            Style::new().fg(palette.desc),
+        ))];
+    }
+    app.skins
+        .iter()
+        .enumerate()
+        .map(|(row, skin)| {
+            let selected = row == idx;
+            let active = skin.id == app.active_skin_id;
+            let mut spans = vec![
+                Span::styled(
+                    if selected { "❯ " } else { "  " },
+                    Style::new()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "█ ",
+                    Style::new().fg(crate::theme::parse_color(&skin.palette.accent)),
+                ),
+                Span::styled(
+                    skin.name.clone(),
+                    if active {
+                        Style::new()
+                            .fg(palette.ok)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(palette.value)
+                    },
+                ),
+            ];
+            if active {
+                spans.push(Span::styled(" ✓", Style::new().fg(palette.ok)));
+            }
+            spans.push(Span::styled(
+                format!("  [{}]", skin.source),
+                Style::new().fg(palette.desc),
+            ));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn export_lines(app: &App) -> Vec<Line<'static>> {
@@ -1468,5 +1562,52 @@ mod tests {
         assert_eq!(line.spans[1].style.fg, Some(gradient_stop(0)));
         assert_eq!(line.spans[2].style.fg, Some(gradient_stop(8)));
         assert_eq!(line.spans[3].style.fg, Some(app.vis.peak));
+    }
+
+    fn app_skin(id: &str, name: &str, source: &str) -> crate::api::SkinEntry {
+        crate::api::SkinEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: source.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn skin_lines_show_rows_badges_and_selection() {
+        let mut app = crate::app::tests::test_app();
+        app.skins = vec![
+            app_skin("wsz:a", "Alpha", "local"),
+            app_skin("builtin:classic", "classic", "builtin"),
+        ];
+        let lines = skin_lines(&app, 1);
+        assert_eq!(lines.len(), 2);
+        let first = line_text(&lines[0]);
+        let second = line_text(&lines[1]);
+        assert!(first.contains("Alpha"));
+        assert!(first.contains("[local]"));
+        assert!(second.contains("classic"));
+        assert!(second.contains("[builtin]"));
+        assert!(!first.contains('❯'));
+        assert!(second.contains('❯'));
+    }
+
+    #[test]
+    fn skin_lines_import_mode_shows_draft_and_hint() {
+        let mut app = crate::app::tests::test_app();
+        app.skin_importing = true;
+        app.skin_import_draft = "/tmp/x.wsz".to_string();
+        app.skin_import_cursor = 10;
+        let lines = skin_lines(&app, 0);
+        let joined = lines.iter().map(line_text).collect::<String>();
+        assert!(joined.contains("/tmp/x.wsz"));
+        assert!(joined.contains("> "));
     }
 }

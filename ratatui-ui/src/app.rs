@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Position, Rect};
 use serde_json::{json, Value};
 
-use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, Status};
+use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, SkinEntry, Status};
 use crate::theme::{Palette, VisPalette};
 
 pub const EQ_BARS: usize = 96;
@@ -75,6 +75,7 @@ pub enum Modal {
     History { action: HistoryAction },
     DurationPicker { record: usize, extend: bool },
     Export,
+    Skins { idx: usize, scroll: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,9 @@ pub enum Command {
     Export(String),
     RefreshHistory,
     Ping,
+    RefreshSkins,
+    SelectSkin(String),
+    ImportSkin(String),
 }
 
 #[derive(Debug)]
@@ -119,6 +123,8 @@ pub enum InMsg {
     Toast(String, ToastKind),
     RerunApplied(Value),
     FavoriteToggled(bool),
+    Skins(Vec<SkinEntry>, String),
+    SkinApplied(SkinEntry),
     Idle,
 }
 
@@ -151,7 +157,9 @@ pub enum ClickTarget {
     ModalBackdrop,
     ModalBody,
     ModalHistoryRow(usize),
+    ModalSkinRow(usize),
     ModalRerunDuration(i32),
+    OpenSkins,
     PlayNext,
     CancelGeneration,
 }
@@ -204,6 +212,12 @@ pub struct App {
     pub eq_snapshot: [u8; EQ_BARS],
     pub hit_map: Vec<HitRegion>,
     pub hover: Option<ClickTarget>,
+    pub skins: Vec<SkinEntry>,
+    pub active_skin_id: String,
+    pub classic_chrome: bool,
+    pub skin_importing: bool,
+    pub skin_import_draft: String,
+    pub skin_import_cursor: usize,
     last_state: String,
     last_queued_id: Option<String>,
 }
@@ -251,6 +265,12 @@ impl App {
             eq_snapshot: [1; EQ_BARS],
             hit_map: Vec::new(),
             hover: None,
+            skins: Vec::new(),
+            active_skin_id: String::new(),
+            classic_chrome: false,
+            skin_importing: false,
+            skin_import_draft: String::new(),
+            skin_import_cursor: 0,
             last_state: String::new(),
             last_queued_id: None,
         }
@@ -583,6 +603,7 @@ impl App {
                 return self.on_duration_key(key, record, extend, tx)
             }
             Modal::Export => return self.on_export_key(key, tx),
+            Modal::Skins { .. } => return self.on_skins_key(key, tx),
             Modal::None => {}
         }
         match key.code {
@@ -638,6 +659,7 @@ impl App {
             KeyCode::Char('o') => self.open_history(tx),
             KeyCode::Char('y') => self.open_rerun(tx),
             KeyCode::Char('g') => self.open_extend(tx),
+            KeyCode::Char('k') => self.open_skins(tx),
             KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
             _ => {}
         }
@@ -657,11 +679,21 @@ impl App {
                         self.modal = Modal::Guide {
                             scroll: scroll.saturating_sub(3),
                         };
+                    } else if let Modal::Skins { idx, scroll } = self.modal {
+                        self.modal = Modal::Skins {
+                            idx,
+                            scroll: scroll.saturating_sub(3),
+                        };
                     }
                 }
                 MouseEventKind::ScrollDown => {
                     if let Modal::Guide { scroll } = self.modal {
                         self.modal = Modal::Guide { scroll: scroll + 3 };
+                    } else if let Modal::Skins { idx, scroll } = self.modal {
+                        self.modal = Modal::Skins {
+                            idx,
+                            scroll: (scroll + 3).min(self.skins.len().saturating_sub(1)),
+                        };
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => match hit.map(|h| h.target) {
@@ -692,6 +724,15 @@ impl App {
                     Some(ClickTarget::ModalRerunDuration(minutes)) => {
                         if let Modal::DurationPicker { record, extend } = self.modal {
                             self.dispatch_duration_pick(record, minutes, extend, tx);
+                        }
+                    }
+                    Some(ClickTarget::ModalSkinRow(idx)) => {
+                        if let Modal::Skins { .. } = self.modal {
+                            if let Some(skin) = self.skins.get(idx) {
+                                let id = skin.id.clone();
+                                self.modal = Modal::None;
+                                self.send(tx, Command::SelectSkin(id));
+                            }
                         }
                     }
                     Some(ClickTarget::ModalBody) => {}
@@ -813,11 +854,13 @@ impl App {
                         ClickTarget::KeyAction(ch) => {
                             self.on_key(KeyEvent::from(KeyCode::Char(ch)), tx);
                         }
+                        ClickTarget::OpenSkins => self.open_skins(tx),
                         ClickTarget::PlayNext => self.send(tx, Command::PlayNext),
                         ClickTarget::CancelGeneration => self.send(tx, Command::CancelGeneration),
                         ClickTarget::ModalBackdrop
                         | ClickTarget::ModalBody
                         | ClickTarget::ModalHistoryRow(_)
+                        | ClickTarget::ModalSkinRow(_)
                         | ClickTarget::ModalRerunDuration(_) => {}
                     }
                 }
@@ -1031,6 +1074,162 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn open_skins(&mut self, tx: &Sender<Command>) {
+        let idx = self
+            .skins
+            .iter()
+            .position(|skin| skin.id == self.active_skin_id)
+            .unwrap_or(0);
+        self.modal = Modal::Skins { idx, scroll: 0 };
+        self.skin_importing = false;
+        self.send(tx, Command::RefreshSkins);
+    }
+
+    /// Applies a resolved skin: palette, visualizer, and the automatic chrome
+    /// state. Builtin entries also sync 't' theme cycling; `announce` toasts.
+    pub fn apply_skin(&mut self, entry: &SkinEntry, announce: bool) {
+        self.palette = Palette::from_skin(&entry.palette);
+        self.vis = VisPalette::from_spec(&entry.vis);
+        self.active_skin_id = entry.id.clone();
+        self.classic_chrome = entry.source != "builtin";
+        if entry.source == "builtin" {
+            if let Some(idx) = self
+                .options
+                .themes
+                .iter()
+                .position(|theme| theme.name == entry.name)
+            {
+                self.theme_idx = idx;
+            }
+        }
+        if announce {
+            self.toast(format!("skin: {}", entry.name), ToastKind::Ok);
+        }
+    }
+
+    /// Daemon skin list + active id: refreshes the list and silently applies
+    /// the active skin when it resolves (startup and after select/import).
+    pub fn apply_skins(&mut self, skins: Vec<SkinEntry>, active: String) {
+        self.skins = skins;
+        self.active_skin_id = active.clone();
+        if let Some(entry) = self.skins.iter().find(|skin| skin.id == active).cloned() {
+            self.apply_skin(&entry, false);
+        }
+    }
+
+    /// Header label: the active skin's name, or the current theme when none.
+    pub fn active_skin_name(&self) -> String {
+        if self.active_skin_id.is_empty() {
+            return self.theme_name();
+        }
+        self.skins
+            .iter()
+            .find(|skin| skin.id == self.active_skin_id)
+            .map(|skin| skin.name.clone())
+            .unwrap_or_else(|| self.theme_name())
+    }
+
+    fn on_skins_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        if self.skin_importing {
+            self.on_skin_import_key(key, tx);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Modal::Skins { idx, .. } = self.modal {
+                    let next = (idx + 1).min(self.skins.len().saturating_sub(1));
+                    self.modal = Modal::Skins {
+                        idx: next,
+                        scroll: next,
+                    };
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Modal::Skins { idx, .. } = self.modal {
+                    let next = idx.saturating_sub(1);
+                    self.modal = Modal::Skins {
+                        idx: next,
+                        scroll: next,
+                    };
+                }
+            }
+            KeyCode::Enter => {
+                if let Modal::Skins { idx, .. } = self.modal {
+                    if let Some(skin) = self.skins.get(idx) {
+                        let id = skin.id.clone();
+                        self.modal = Modal::None;
+                        self.send(tx, Command::SelectSkin(id));
+                    }
+                }
+            }
+            KeyCode::Char('i') => {
+                self.skin_importing = true;
+                self.skin_import_draft.clear();
+                self.skin_import_cursor = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_skin_import_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        match key.code {
+            KeyCode::Esc => {
+                self.skin_importing = false;
+                self.skin_import_draft.clear();
+                self.skin_import_cursor = 0;
+            }
+            KeyCode::Enter => {
+                let path = self.skin_import_draft.trim().to_string();
+                if path.is_empty() {
+                    self.toast("skin path is empty", ToastKind::Err);
+                    return;
+                }
+                self.skin_importing = false;
+                self.send(tx, Command::ImportSkin(path));
+            }
+            KeyCode::Backspace => {
+                if self.skin_import_cursor > 0 {
+                    let byte = self.skin_import_byte_index(self.skin_import_cursor - 1);
+                    self.skin_import_draft.remove(byte);
+                    self.skin_import_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if self.skin_import_cursor < self.skin_import_draft.chars().count() {
+                    let byte = self.skin_import_byte_index(self.skin_import_cursor);
+                    self.skin_import_draft.remove(byte);
+                }
+            }
+            KeyCode::Left => {
+                self.skin_import_cursor = self.skin_import_cursor.saturating_sub(1)
+            }
+            KeyCode::Right => {
+                if self.skin_import_cursor < self.skin_import_draft.chars().count() {
+                    self.skin_import_cursor += 1;
+                }
+            }
+            KeyCode::Char(c) => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.skin_import_draft.chars().count() < 256
+                {
+                    let byte = self.skin_import_byte_index(self.skin_import_cursor);
+                    self.skin_import_draft.insert(byte, c);
+                    self.skin_import_cursor += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn skin_import_byte_index(&self, char_idx: usize) -> usize {
+        self.skin_import_draft
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.skin_import_draft.len())
     }
 
     fn on_export_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
@@ -1740,5 +1939,157 @@ pub(crate) mod tests {
             }
             other => panic!("expected Extend, got {other:?}"),
         }
+    }
+
+    fn skin_entry(id: &str, name: &str, source: &str) -> SkinEntry {
+        SkinEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: source.to_string(),
+            palette: crate::api::SkinPaletteSpec {
+                accent: "#ff00aa".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn k_key_opens_skins_modal_and_refreshes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.on_key(key(KeyCode::Char('k')), &tx);
+        assert!(matches!(app.modal, Modal::Skins { idx: 0, scroll: 0 }));
+        assert!(matches!(rx.try_recv(), Ok(Command::RefreshSkins)));
+    }
+
+    #[test]
+    fn apply_skins_sets_palette_vis_and_chrome() {
+        let mut app = test_app();
+        let wsz = skin_entry("wsz:abc123", "Alpha", "local");
+        app.apply_skins(vec![wsz], "wsz:abc123".to_string());
+        assert_eq!(app.active_skin_id, "wsz:abc123");
+        assert_eq!(
+            app.palette.accent,
+            ratatui::style::Color::Rgb(255, 0, 170)
+        );
+        assert!(app.classic_chrome);
+
+        let mut builtin_app = test_app();
+        builtin_app.apply_skins(
+            vec![skin_entry("builtin:classic", "classic", "builtin")],
+            "builtin:classic".to_string(),
+        );
+        assert!(!builtin_app.classic_chrome);
+    }
+
+    #[test]
+    fn apply_skin_syncs_builtin_theme_and_toasts() {
+        let mut app = test_app();
+        let last = app.options.themes.len() - 1;
+        let name = app.options.themes[last].name.clone();
+        let entry = SkinEntry {
+            name: name.clone(),
+            source: "builtin".to_string(),
+            ..Default::default()
+        };
+        app.apply_skin(&entry, true);
+        assert_eq!(app.theme_idx, last);
+        assert!(app.toasts.iter().any(|t| t.msg.contains(&name)));
+    }
+
+    #[test]
+    fn skins_modal_down_then_enter_selects() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.skins = vec![
+            skin_entry("wsz:a", "A", "local"),
+            skin_entry("wsz:b", "B", "museum"),
+        ];
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Down), &tx);
+        assert!(matches!(app.modal, Modal::Skins { idx: 1, .. }));
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(rx.try_recv(), Ok(Command::SelectSkin(id)) if id == "wsz:b"));
+    }
+
+    #[test]
+    fn skins_modal_up_clamps_and_esc_closes() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.skins = vec![skin_entry("wsz:a", "A", "local")];
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Up), &tx);
+        assert!(matches!(app.modal, Modal::Skins { idx: 0, .. }));
+        app.on_key(key(KeyCode::Esc), &tx);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn skins_import_typing_and_enter() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        assert!(app.skin_importing);
+        for ch in "/tmp/x.wsz".chars() {
+            app.on_key(key(KeyCode::Char(ch)), &tx);
+        }
+        assert_eq!(app.skin_import_draft, "/tmp/x.wsz");
+        assert_eq!(app.skin_import_cursor, 10);
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(!app.skin_importing);
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+        assert!(matches!(rx.try_recv(), Ok(Command::ImportSkin(p)) if p == "/tmp/x.wsz"));
+
+        // Esc during import cancels the import but keeps the modal open
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        app.on_key(key(KeyCode::Esc), &tx);
+        assert!(!app.skin_importing);
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+
+        // Empty draft + Enter stays in import mode and sends nothing
+        app.on_key(key(KeyCode::Char('i')), &tx);
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(app.skin_importing);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn modal_skin_row_click_selects() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.skins = vec![
+            skin_entry("wsz:a", "A", "local"),
+            skin_entry("wsz:b", "B", "local"),
+        ];
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        render_for_test(&mut app);
+        let (x, y) = region_center(&app, ClickTarget::ModalSkinRow(1));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), x, y), &tx);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(rx.try_recv(), Ok(Command::SelectSkin(id)) if id == "wsz:b"));
+    }
+
+    #[test]
+    fn header_skin_name_click_opens_skins_modal() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+        let (x, y) = region_center(&app, ClickTarget::OpenSkins);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), x, y), &tx);
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+    }
+
+    #[test]
+    fn active_skin_name_prefers_active_skin() {
+        let mut app = test_app();
+        assert_eq!(app.active_skin_name(), app.theme_name());
+        app.skins = vec![skin_entry("wsz:a", "Alpha", "local")];
+        app.active_skin_id = "wsz:a".to_string();
+        assert_eq!(app.active_skin_name(), "Alpha");
+        app.active_skin_id = "wsz:missing".to_string();
+        assert_eq!(app.active_skin_name(), app.theme_name());
     }
 }

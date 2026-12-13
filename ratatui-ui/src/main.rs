@@ -316,6 +316,28 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
                 Ok(records) => InMsg::Records(records),
                 Err(err) => InMsg::Toast(format!("history refresh failed: {err}"), ToastKind::Err),
             },
+            Command::RefreshSkins => match api.skins() {
+                Ok((skins, active)) => InMsg::Skins(skins, active),
+                Err(err) => InMsg::Toast(format!("skin list failed: {err}"), ToastKind::Err),
+            },
+            Command::SelectSkin(skin_id) => match api.select_skin(&skin_id) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin select failed: {err}"), ToastKind::Err),
+            },
+            Command::ImportSkin(path) => match api.import_skin(&path) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin import failed: {err}"), ToastKind::Err),
+            },
         };
         let _ = tx.send(message);
         let _ = tx.send(InMsg::Idle);
@@ -347,6 +369,7 @@ fn run(
     let mut app = App::new(options);
     app.init_selection();
     let _ = cmd_tx.send(Command::RefreshHistory);
+    let _ = cmd_tx.send(Command::RefreshSkins);
 
     loop {
         while let Ok(message) = status_rx.try_recv() {
@@ -389,6 +412,8 @@ fn run(
                 }
                 InMsg::Status(Err(err)) => app.status_err(err),
                 InMsg::Records(records) => app.records = records,
+                InMsg::Skins(skins, active) => app.apply_skins(skins, active),
+                InMsg::SkinApplied(skin) => app.apply_skin(&skin, true),
                 InMsg::Toast(msg, kind) => app.toast(msg, kind),
                 InMsg::RerunApplied(request) => app.apply_rerun_request(&request),
                 InMsg::FavoriteToggled(favorite) => app.toast(
