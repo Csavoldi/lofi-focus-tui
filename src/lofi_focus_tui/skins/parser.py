@@ -130,7 +130,9 @@ def _parse_rgb(line: str | None, default: RGB) -> RGB:
     cleaned = _strip_comment(line)
     if not cleaned:
         return default
-    parts = cleaned.split(",")
+    # real .wsz packs carry trailing commas ("0,128,255,") and stray spaces;
+    # drop blank fields, then require exactly three
+    parts = [part for part in cleaned.split(",") if part.strip()]
     if len(parts) != 3:
         return default
     try:

@@ -22,6 +22,7 @@ from lofi_focus_tui.skins.palette import (
     rgb_of,
 )
 from lofi_focus_tui.skins.parser import (
+    DEFAULT_BG,
     DEFAULT_PEAK,
     DEFAULT_SCOPE,
     DEFAULT_SPECTRUM,
@@ -181,6 +182,30 @@ def test_pledit_missing_file_is_empty():
 
 
 # --- archive loading & security ----------------------------------------------
+
+
+def test_parse_viscolor_tolerates_trailing_commas_and_crlf():
+    """Real .wsz packs (e.g. VADER1.wsz) carry trailing commas and CRLF;
+    every line must still parse instead of silently falling back."""
+    rows = ["0,128,255,", "0,128,255,"]                      # bg, grid
+    rows += [f"{2 + i},{3 + i},{4 + i}," for i in range(16)]  # 2..17 spectrum top->bottom
+    rows += [f"{20 + i},{21 + i},{22 + i}," for i in range(5)]  # 18..22 scope
+    rows += ["255,255,255,"]                                  # 23 peak
+    text = "\r\n".join(rows) + "\r\n"
+    colors = parse_viscolor(text)
+    assert colors.bg == (0, 128, 255)
+    assert colors.grid == (0, 128, 255)
+    # line 2 is the TOP stop; spectrum is stored bottom-to-top
+    assert colors.spectrum[-1] == (2, 3, 4)
+    assert colors.spectrum[0] == (17, 18, 19)
+    assert colors.scope == tuple((20 + i, 21 + i, 22 + i) for i in range(5))
+    assert colors.peak == (255, 255, 255)
+
+
+def test_parse_viscolor_still_rejects_garbage():
+    colors = parse_viscolor("not,a,color\n300,0,0\n1,2\n")
+    assert colors.bg == DEFAULT_BG
+    assert colors.spectrum == DEFAULT_SPECTRUM
 
 
 def test_load_wsz_empty_archive_is_valid():
