@@ -481,3 +481,47 @@ def test_full_skin_payload_shape():
     assert payload["palette"]["value"] == "#ffffff"
     assert len(payload["vis"]["spectrum"]) == 16
     assert payload["vis"]["spectrum"][0] == "#111213"  # bottom stop = file line 17
+
+
+# --- final-review fixes: panel/selected backgrounds and oversized imports ----
+
+
+def test_palette_normalizes_fgs_against_panel_and_selected_bgs():
+    # Dark NormalBG but light MbBG/SelectedBG: the UI paints value/accent/desc
+    # on panel_bg (clock, pills, header bar) and rows on selected_bg, so those
+    # pairs must clear WCAG AA too — not just the NormalBG reference.
+    pledit = parse_pledit(
+        "[Text]\nNormal=FF00FF\nCurrent=00FF00\nNormalBG=101010\n"
+        "MbBG=E0E0E0\nSelectedBG=D0D0D0\n"
+    )
+    palette = build_palette(pledit, None, THEMES["city_pop"])
+    panel = rgb_of(palette.panel_bg)
+    selected = rgb_of(palette.selected_bg)
+    assert panel is not None and selected is not None
+    # value/desc render on the header bar + clock, accent on the header,
+    # label on the pills — all four go through ensure_contrast_all, so these
+    # three (label is a theme name here) must clear AA on every surface.
+    for field in ("value", "accent", "desc"):
+        fg = rgb_of(getattr(palette, field))
+        assert fg is not None
+        assert contrast_ratio(fg, panel) >= 4.5, f"{field} unreadable on panel_bg"
+        assert (
+            contrast_ratio(fg, selected) >= 4.5
+        ), f"{field} unreadable on selected_bg"
+
+
+def test_oversized_local_file_is_rejected_before_reading(tmp_path, monkeypatch):
+    # The 5MB compressed cap must fail fast: stat the file, reject, never read.
+    big = tmp_path / "huge.wsz"
+    big.write_bytes(b"\x00" * (parser.MAX_COMPRESSED_BYTES + 1))
+    read_calls: list = []
+    real_read_bytes = parser.Path.read_bytes
+
+    def spy(self):
+        read_calls.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(parser.Path, "read_bytes", spy)
+    with pytest.raises(SkinParseError, match="compressed size"):
+        parser.load_wsz(big)
+    assert read_calls == [], "oversized file was read into memory before the cap check"

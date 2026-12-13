@@ -261,6 +261,12 @@ def load_wsz(source: Path | bytes) -> WszArchive:
         origin = source
         try:
             compressed_size = source.stat().st_size
+        except OSError as exc:
+            raise SkinParseError(f"cannot read skin archive: {exc}") from exc
+        # fail fast on oversized files: never read them into memory
+        if compressed_size > MAX_COMPRESSED_BYTES:
+            raise SkinParseError("skin archive exceeds the compressed size limit")
+        try:
             blob = source.read_bytes()
         except OSError as exc:
             raise SkinParseError(f"cannot read skin archive: {exc}") from exc

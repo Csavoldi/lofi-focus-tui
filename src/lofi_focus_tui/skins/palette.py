@@ -132,6 +132,66 @@ def ensure_contrast(fg: RGB, bg: RGB, min_ratio: float = MIN_CONTRAST) -> RGB:
     return best_color
 
 
+def ensure_contrast_all(
+    fg: RGB, bases: list[RGB], min_ratio: float = MIN_CONTRAST
+) -> RGB:
+    """Minimum-movement ``fg`` reaching ``min_ratio`` against *every* base.
+
+    The UI renders one normalized foreground on several surfaces (terminal
+    background, panel background, selected-row background), so a single color
+    must clear the ratio on all of them at once.
+    """
+    if all(contrast_ratio(fg, base) >= min_ratio for base in bases):
+        return fg
+    best_movement: int | None = None
+    best_color: RGB | None = None
+    for target in (_WHITE, _DARK_REFERENCE):
+        current = fg
+        for _ in range(256):
+            current = _step_toward(current, target)
+            if all(contrast_ratio(current, base) >= min_ratio for base in bases):
+                movement = sum(abs(current[i] - fg[i]) for i in range(3))
+                if best_movement is None or movement < best_movement:
+                    best_movement = movement
+                    best_color = current
+                break
+    if best_color is None:  # pragma: no cover - bases share one family after clamping
+        return ensure_contrast(fg, bases[0], min_ratio)
+    return best_color
+
+
+def _clamp_bg_family(bg: RGB, reference: RGB, min_ratio: float = MIN_CONTRAST) -> RGB:
+    """Keep a declared panel background in ``reference``'s luminance family.
+
+    Normalized foregrounds are tuned for the NormalBG family (light text on a
+    dark ref, dark text on a light ref). A panel declared on the opposite side
+    of the spectrum would render them illegibly, so step the panel toward the
+    end of the spectrum that makes the family's text color legible against it.
+    """
+    white_ref = contrast_ratio(_WHITE, reference) >= min_ratio
+    if white_ref:
+        text_color = _WHITE
+        if contrast_ratio(text_color, bg) >= min_ratio:
+            return bg
+    elif contrast_ratio(_DARK_REFERENCE, bg) >= min_ratio:
+        return bg
+    else:
+        text_color = _DARK_REFERENCE
+    best_movement: int | None = None
+    best_color: RGB | None = None
+    for target in (_WHITE, _DARK_REFERENCE):
+        current = bg
+        for _ in range(256):
+            current = _step_toward(current, target)
+            if contrast_ratio(text_color, current) >= min_ratio:
+                movement = sum(abs(current[i] - bg[i]) for i in range(3))
+                if best_movement is None or movement < best_movement:
+                    best_movement = movement
+                    best_color = current
+                break
+    return best_color if best_color is not None else bg
+
+
 @dataclass(frozen=True)
 class SkinPalette:
     """Flat ``#rrggbb`` palette matching the Rust ``ThemeSpec`` wire shape."""
@@ -235,20 +295,38 @@ def _palette_from_pledit(pledit: PleditText, base: Theme) -> SkinPalette:
     normal = rgb_of(pledit.normal)
     current = rgb_of(pledit.current)
 
-    value = ensure_contrast(normal or rgb_of(base.value) or _WHITE, reference)
+    # The UI also paints these foregrounds on panel_bg (segmented clock,
+    # 48 kHz/STEREO pills, header bar) and selected_bg (modal rows): clamp
+    # those backgrounds into the reference's luminance family, then normalize
+    # against every surface actually rendered.
+    panel_bg_rgb = rgb_of(pledit.mb_bg)
+    selected_bg_rgb = rgb_of(pledit.selected_bg)
+    if panel_bg_rgb is not None:
+        panel_bg_rgb = _clamp_bg_family(panel_bg_rgb, reference)
+    if selected_bg_rgb is not None:
+        selected_bg_rgb = _clamp_bg_family(selected_bg_rgb, reference)
+    bases = [reference]
+    if panel_bg_rgb is not None:
+        bases.append(panel_bg_rgb)
+    if selected_bg_rgb is not None:
+        bases.append(selected_bg_rgb)
+
+    value = ensure_contrast_all(normal or rgb_of(base.value) or _WHITE, bases)
     if normal is not None and bg is not None:
-        desc = ensure_contrast(_mix(normal, bg, 0.5), reference)
+        desc = ensure_contrast_all(_mix(normal, bg, 0.5), bases)
     else:
-        desc = ensure_contrast(normal or rgb_of(base.desc) or _WHITE, reference)
+        desc = ensure_contrast_all(normal or rgb_of(base.desc) or _WHITE, bases)
 
     label_rgb = rgb_of(base.label)
     label = (
-        hex_of(ensure_contrast(label_rgb, reference))
+        hex_of(ensure_contrast_all(label_rgb, bases))
         if label_rgb is not None
         else base.label
     )
 
-    accent = ensure_contrast(current or rgb_of(base.accent) or _WHITE, reference)
+    accent = ensure_contrast_all(current or rgb_of(base.accent) or _WHITE, bases)
+    # ok/info/error never render on panel_bg/selected_bg surfaces — the
+    # terminal background (reference) is the only surface they need.
     ok = ensure_contrast(current or rgb_of(base.ok) or _WHITE, reference)
     info = ensure_contrast(
         rgb_of(pledit.mb_fg) or rgb_of(base.info) or _WHITE, reference
@@ -266,8 +344,8 @@ def _palette_from_pledit(pledit: PleditText, base: Theme) -> SkinPalette:
         ok=hex_of(ok),
         error=hex_of(error),
         bg=pledit.normal_bg,
-        panel_bg=pledit.mb_bg,
-        selected_bg=pledit.selected_bg,
+        panel_bg=hex_of(panel_bg_rgb) if panel_bg_rgb is not None else None,
+        selected_bg=hex_of(selected_bg_rgb) if selected_bg_rgb is not None else None,
     )
 
 

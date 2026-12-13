@@ -1046,20 +1046,23 @@ fn render_transport_strip(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Style::new().fg(palette.accent)
         };
+        // Buttons render as 7-char cells ("[ xx ] "): the hit rect covers the
+        // whole cell, so glyph columns and click targets cannot drift apart.
+        let cell_width = text.chars().count() as u16 + 1;
         if col < right_edge {
             push_hit(
                 &mut app.hit_map,
                 Rect {
                     x: col,
                     y: area.y,
-                    width: text.chars().count() as u16,
+                    width: cell_width,
                     height: 1,
                 },
                 ClickTarget::Transport(action),
             );
         }
-        spans.push(Span::styled(text, style));
-        col += 7;
+        spans.push(Span::styled(format!("{text} "), style));
+        col += cell_width;
     }
 
     let pill = |s: &str| -> Span<'static> {
@@ -1960,6 +1963,33 @@ mod tests {
                     .iter()
                     .any(|r| r.target == ClickTarget::Transport(action)),
                 "missing hit target for {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_hit_rects_align_with_rendered_glyphs() {
+        let mut app = crate::app::tests::test_app();
+        app.classic_chrome = true;
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let mut rects: Vec<_> = app
+            .hit_map
+            .iter()
+            .filter(|region| matches!(region.target, ClickTarget::Transport(_)))
+            .map(|region| region.rect)
+            .collect();
+        rects.sort_by_key(|rect| rect.x);
+        assert_eq!(rects.len(), 6);
+        let buffer = terminal.backend().buffer();
+        for rect in rects {
+            let cell = &buffer[(rect.x, rect.y)];
+            assert_eq!(
+                cell.symbol(),
+                "[",
+                "hit rect at col {} does not start on a rendered transport button",
+                rect.x
             );
         }
     }

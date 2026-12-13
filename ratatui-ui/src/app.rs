@@ -725,9 +725,16 @@ impl App {
                     if let Modal::Guide { scroll } = self.modal {
                         self.modal = Modal::Guide { scroll: scroll + 3 };
                     } else if let Modal::Skins { idx, scroll } = self.modal {
+                        // clamp against the list actually rendered: museum
+                        // results in search mode, installed skins otherwise
+                        let rows = if self.skin_searching {
+                            self.skin_search_results.len()
+                        } else {
+                            self.skins.len()
+                        };
                         self.modal = Modal::Skins {
                             idx,
-                            scroll: (scroll + 3).min(self.skins.len().saturating_sub(1)),
+                            scroll: (scroll + 3).min(rows.saturating_sub(1)),
                         };
                     }
                 }
@@ -2442,5 +2449,31 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Modal::None));
         assert!(!app.skin_searching);
         assert!(matches!(rx.try_recv(), Ok(Command::MuseumInstall(md5)) if md5 == MD5_B));
+    }
+
+    #[test]
+    fn skins_search_mode_wheel_scroll_clamps_against_results() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        // nothing installed: the old clamp (skins.len()) pinned scroll at 0
+        // and made museum results below the fold unreachable by mouse
+        app.skins = vec![];
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.skin_searching = true;
+        app.skin_search_results = vec![
+            museum_hit(MD5_A, "Alpha"),
+            museum_hit(MD5_B, "Beta"),
+            museum_hit(&"c".repeat(32), "Gamma"),
+        ];
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 5, 5), &tx);
+        let Modal::Skins { scroll, .. } = app.modal else {
+            panic!("modal closed");
+        };
+        assert_eq!(scroll, 2, "wheel must scroll through search results");
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollDown, 5, 5), &tx);
+        let Modal::Skins { scroll, .. } = app.modal else {
+            panic!("modal closed");
+        };
+        assert_eq!(scroll, 2, "scroll must clamp at the last result");
     }
 }
