@@ -50,6 +50,8 @@ class ParsedVibe:
     vector: VibeVector | None
     matched_terms: tuple[str, ...]
     cleaned_prompt: str
+    sound_design_tags: tuple[str, ...] = ()
+    is_club: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,10 +68,12 @@ class SolvedVibe:
     patina_phrase: str
     matched_terms: tuple[str, ...]
     cleaned_prompt: str
+    sound_design_tags: tuple[str, ...] = ()
+    is_club: bool = False
 
 
 # ============================================================================
-# Named Vibes (9 explicit presets + auto)
+# Named Vibes (9 focus presets + 12 club sound-design presets + auto)
 # ============================================================================
 
 VIBE_PROFILES: dict[str, VibeVector] = {
@@ -82,6 +86,126 @@ VIBE_PROFILES: dict[str, VibeVector] = {
     "neon_drive": VibeVector(0.10, 0.80, 0.20, 0.55),
     "bittersweet_dusk": VibeVector(-0.35, 0.35, 0.75, 0.60),
     "weightless_cosmos": VibeVector(0.05, 0.10, 0.30, 0.98),
+    # Dubstep / experimental bass / house / UKG sound-design vibes
+    "glorpy": VibeVector(-0.10, 0.78, 0.25, 0.50),
+    "wonky": VibeVector(0.05, 0.72, 0.35, 0.45),
+    "wobbly": VibeVector(-0.35, 0.80, 0.25, 0.40),
+    "froggy": VibeVector(-0.20, 0.82, 0.20, 0.35),
+    "stanky": VibeVector(-0.45, 0.85, 0.30, 0.35),
+    "scrunchy": VibeVector(-0.30, 0.90, 0.15, 0.35),
+    "sludge": VibeVector(-0.55, 0.62, 0.45, 0.55),
+    "bouncy": VibeVector(0.20, 0.82, 0.25, 0.35),
+    "bubbly": VibeVector(0.35, 0.75, 0.30, 0.45),
+    "donky": VibeVector(0.15, 0.80, 0.22, 0.32),
+    "rolling": VibeVector(-0.10, 0.85, 0.20, 0.38),
+    "acidic": VibeVector(-0.15, 0.82, 0.22, 0.42),
+}
+
+# Verified acoustic/synthesis descriptor expansions for colloquial club/bass terms.
+# ACE-Step's DiT responds strongly to concrete synthesis & groove phrasing rather than raw slang.
+CLUB_VIBE_TIMBRES: dict[str, tuple[str, ...]] = {
+    "glorpy": (
+        "wet squelchy resonant low-pass filter bass",
+        "rubbery pitch-bent FM synth",
+        "liquid formant sweeps",
+        "bouncy syncopated sub bass",
+    ),
+    "wonky": (
+        "swung off-kilter groove",
+        "pitch-bending rubbery synth bass",
+        "lopsided syncopated halftime drums",
+        "eccentric choppy synth stabs",
+    ),
+    "wobbly": (
+        "heavy LFO wobble bass",
+        "sweeping resonant low-pass filter",
+        "deep sub-bass weight",
+    ),
+    "froggy": (
+        "talking formant vowel bass",
+        "croaking comb-filtered mid-bass",
+        "elastic upward pitch-bent synths",
+        "metallic snare clank",
+    ),
+    "stanky": (
+        "gritty saturated dirty bass growls",
+        "nasty distorted mid-bass",
+        "swaggering heavy pocket",
+        "raw sub-bass pressure",
+    ),
+    "scrunchy": (
+        "heavily distorted crunchy wavetable bass",
+        "abrasive metallic mid-bass growls",
+        "bitcrushed upper harmonics",
+        "aggressive compressed punchy drums",
+    ),
+    "sludge": (
+        "thick heavy swampy reese bass",
+        "slow syrupy detuned sub-bass swells",
+        "dark dense low-mid weight",
+    ),
+    "bouncy": (
+        "bouncy elastic syncopated bassline",
+        "pumping sidechain groove",
+        "tight punchy club kick",
+    ),
+    "bubbly": (
+        "bubbly liquid filter-pluck synths",
+        "playful effervescent bouncing bassline",
+        "shuffled crisp percussion",
+    ),
+    "donky": (
+        "rubbery hollow FM donk bass",
+        "punchy short pitch-envelope synth plucks",
+        "shuffled off-beat hi-hats",
+    ),
+    "rolling": (
+        "relentless rolling 16th-note bassline",
+        "hypnotic driving club groove",
+        "shuffling crisp shakers",
+    ),
+    "acidic": (
+        "hypnotic squelchy 303 acid bassline",
+        "twisting high-resonance filter sweeps",
+        "driving analog drum machine",
+    ),
+}
+
+SLANG_ALIASES: dict[str, str] = {
+    "glorp": "glorpy",
+    "glorpy": "glorpy",
+    "slimey": "glorpy",
+    "slimy": "glorpy",
+    "zappy": "glorpy",
+    "lasery": "glorpy",
+    "wonky": "wonky",
+    "wobbly": "wobbly",
+    "wubby": "wobbly",
+    "wub": "wobbly",
+    "wubs": "wobbly",
+    "froggy": "froggy",
+    "yoink": "froggy",
+    "yoi": "froggy",
+    "stanky": "stanky",
+    "stankface": "stanky",
+    "filthy": "stanky",
+    "grimey": "stanky",
+    "grimy": "stanky",
+    "scrunchy": "scrunchy",
+    "crunchy": "scrunchy",
+    "gnarly": "scrunchy",
+    "neuro": "scrunchy",
+    "sludge": "sludge",
+    "swampy": "sludge",
+    "bouncy": "bouncy",
+    "chunky": "bouncy",
+    "bubbly": "bubbly",
+    "donk": "donky",
+    "donky": "donky",
+    "rolling": "rolling",
+    "acidic": "acidic",
+    "acid": "acidic",
+    "squelchy": "acidic",
 }
 
 
@@ -415,6 +539,9 @@ def parse_vibe_text(text: str) -> ParsedVibe:
     tokens = re.findall(r"\b\w+\b", text_lower)
 
     matched_terms: list[str] = []
+    sound_tags: list[str] = []
+    seen_sound_tags: set[str] = set()
+    is_club = False
     cleaned_tokens = list(tokens)
     vector_sum = [0.0, 0.0, 0.0, 0.0]
     has_any_match = False  # Track if we processed any lexicon token (even negated)
@@ -465,7 +592,7 @@ def parse_vibe_text(text: str) -> ParsedVibe:
                 i += 2
                 continue
 
-        # Try to match unigram
+        # Try to match unigram or colloquial sound-design slang
         if token in _UNIGRAM_LEXICON:
             delta = _UNIGRAM_LEXICON[token]
             has_any_match = True
@@ -482,6 +609,29 @@ def parse_vibe_text(text: str) -> ParsedVibe:
             for j in range(4):
                 vector_sum[j] += delta[j] * intensifier_multiplier
             intensifier_multiplier = 1.0  # Reset after use
+        elif token in SLANG_ALIASES:
+            canonical = SLANG_ALIASES[token]
+            profile = VIBE_PROFILES[canonical]
+            delta = (profile.valence, profile.arousal, profile.warmth, profile.space)
+            has_any_match = True
+            # Always strip raw slang from cleaned_prompt so ACE-Step gets the
+            # acoustic synthesis expansion instead of an out-of-vocab word.
+            cleaned_tokens[i] = ""
+
+            if negated_next:
+                delta = tuple(-d for d in delta)
+                negated_next = False
+            else:
+                matched_terms.append(token)
+                is_club = True
+                for phrase in CLUB_VIBE_TIMBRES.get(canonical, ()):
+                    if phrase not in seen_sound_tags and len(sound_tags) < 5:
+                        seen_sound_tags.add(phrase)
+                        sound_tags.append(phrase)
+
+            for j in range(4):
+                vector_sum[j] += delta[j] * intensifier_multiplier
+            intensifier_multiplier = 1.0
 
         i += 1
 
@@ -495,12 +645,16 @@ def parse_vibe_text(text: str) -> ParsedVibe:
             vector=vector,
             matched_terms=tuple(matched_terms),
             cleaned_prompt=cleaned_prompt,
+            sound_design_tags=tuple(sound_tags),
+            is_club=is_club,
         )
 
     return ParsedVibe(
         vector=None,
         matched_terms=(),
         cleaned_prompt=text.strip(),
+        sound_design_tags=(),
+        is_club=False,
     )
 
 
@@ -767,6 +921,24 @@ def solve_musical_params(
         tuple(style_tags), patina_phrase, space_phrase
     )
 
+    from lofi_focus_tui.options import PRESET_OPTIONS
+
+    preset_option = PRESET_OPTIONS.get(preset)
+    preset_is_club = preset_option is not None and preset_option.style_family == "club"
+
+    sound_tags: list[str] = []
+    seen_sound: set[str] = set()
+    if vibe in CLUB_VIBE_TIMBRES:
+        for phrase in CLUB_VIBE_TIMBRES[vibe]:
+            if phrase not in seen_sound and len(sound_tags) < 5:
+                seen_sound.add(phrase)
+                sound_tags.append(phrase)
+    for phrase in parsed.sound_design_tags:
+        if phrase not in seen_sound and len(sound_tags) < 5:
+            seen_sound.add(phrase)
+            sound_tags.append(phrase)
+    is_club = preset_is_club or (vibe in CLUB_VIBE_TIMBRES) or parsed.is_club
+
     return SolvedVibe(
         vector=vector,
         key_scale=key_scale,
@@ -778,6 +950,8 @@ def solve_musical_params(
         patina_phrase=patina_phrase,
         matched_terms=parsed.matched_terms,
         cleaned_prompt=parsed.cleaned_prompt,
+        sound_design_tags=tuple(sound_tags),
+        is_club=is_club,
     )
 
 
@@ -786,18 +960,70 @@ def solve_musical_params(
 # ============================================================================
 
 
+def _compose_club_section_arc(
+    duration_seconds: int,
+    energy: str,
+    sound_design_tags: tuple[str, ...],
+    section: str = "",
+) -> str:
+    """Compose club/electronic drop arrangement tags for ACE-Step 1.5."""
+    energy_mod = "heavy" if energy == "high" else ("deep" if energy == "low" else "energetic")
+    drop_focus = (
+        ", ".join(sound_design_tags[:2])
+        if sound_design_tags
+        else "heavy modulated bass, tight rhythmic groove"
+    )
+    if section:
+        if section in {"warmup", "settle", "intro"}:
+            return "[Intro - atmospheric synth texture, filtered drums]"
+        if section == "momentum":
+            return "[Build-Up - rising filter sweep, accelerating snare roll]"
+        if section == "cooldown":
+            return "[Outro - groove strips back, low-pass filter sweep]"
+        return f"[Drop - {drop_focus}, punchy drums, deep sub pocket]"
+
+    if duration_seconds < 20:
+        return "[Instrumental]"
+
+    if duration_seconds < 60:
+        return "\n\n".join([
+            "[Intro - filtered percussion, eerie synth texture]",
+            "[Build-Up - rising filter sweep, tight snare roll]",
+            f"[Drop - {drop_focus}, punchy drums, deep sub pocket]",
+        ])
+
+    return "\n\n".join([
+        "[Intro - filtered percussion, atmospheric synth texture]",
+        "[Build-Up - rising filter sweep, accelerating snare roll, building tension]",
+        f"[Drop - {drop_focus}, punchy drums, deep sub pocket]",
+        "[Breakdown - stripped-back atmospheric interlude, filtered synth motif]",
+        f"[Second Drop - {energy_mod} alternate bass pattern, glitch fills, full energy]",
+        "[Outro - groove strips back, low-pass filter sweep]",
+    ])
+
+
 def compose_section_arc_lyrics(
     duration_seconds: int,
     energy: str,
     vector: VibeVector,
     section: str = "",
+    style_family: str = "focus",
+    sound_design_tags: tuple[str, ...] = (),
 ) -> str:
     """Compose instrumental section-arc lyrics.
 
     Multi-chunk: returns section tag compatible with existing behavior.
-    Single-track short (<45s): returns "[Instrumental]".
-    Single-track long (>=45s): returns vibe-shaped multi-section arc.
+    Single-track short (<45s focus / <20s club): returns "[Instrumental]".
+    Single-track long: returns vibe- or club-shaped multi-section arc.
     """
+    if style_family == "club":
+        return _compose_club_section_arc(
+            duration_seconds=duration_seconds,
+            energy=energy,
+            sound_design_tags=sound_design_tags,
+            section=section,
+        )
+
     # Multi-chunk: return section tag
     if section:
         # Determine energy modifier
@@ -886,6 +1112,8 @@ def compose_section_arc_lyrics(
 # ============================================================================
 
 __all__ = [
+    "CLUB_VIBE_TIMBRES",
+    "SLANG_ALIASES",
     "VibeVector",
     "ParsedVibe",
     "SolvedVibe",

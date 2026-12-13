@@ -232,6 +232,9 @@ class CompositionBlueprint(BaseModel):
     keys_choice: str | None = None
     drums_choice: str | None = None
     bass_choice: str | None = None
+    # Club/electronic sound-design metadata derived from preset/vibe/slang.
+    style_family: Literal["focus", "club"] = "focus"
+    sound_design_tags: list[str] = Field(default_factory=list)
 
     @field_validator("vocal_mode", mode="before")
     @classmethod

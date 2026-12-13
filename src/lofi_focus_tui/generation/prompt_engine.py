@@ -2,6 +2,7 @@ import re
 
 from lofi_focus_tui.domain import CompositionBlueprint, EnergyLevel
 from lofi_focus_tui.generation.vibe_engine import (
+    SLANG_ALIASES,
     VIBE_PROFILES,
     compose_section_arc_lyrics,
     parse_vibe_text,
@@ -11,6 +12,8 @@ from lofi_focus_tui.options import TEXTURE_OPTIONS
 
 MAX_PROMPT_LENGTH = 1024
 MAX_CORE_TAGS = 12
+MAX_CLUB_CORE_TAGS = 14
+_CLUB_MIX_PHRASE = "punchy club mix, clean sub-bass headroom, tight rhythmic pocket"
 SEPARATOR = ". "
 _PAD_BED_MARKER = "sustained warm pad bed"
 
@@ -195,7 +198,8 @@ def _clean_user_atmosphere(raw_prompt: str) -> str:
     text = raw_prompt.strip()
     if not text:
         return ""
-    if _NEGATION_WORD_RE.search(text):
+    tokens = re.findall(r"\b\w+\b", text.lower())
+    if _NEGATION_WORD_RE.search(text) or any(tok in SLANG_ALIASES for tok in tokens):
         return parse_vibe_text(text).cleaned_prompt
     return text
 
@@ -204,13 +208,22 @@ def _budget_core_tags(
     blueprint: CompositionBlueprint,
     tempo_phrase: str,
 ) -> tuple[list[str], list[str]]:
-    genre = (
-        "instrumental lo-fi"
-        if blueprint.vocal_mode == "instrumental"
-        else "lo-fi with vocals"
-    )
-    mood = _ENERGY_CAPTION_WORDS[blueprint.energy]
-    anchor = f"{mood} {genre}"
+    is_club = blueprint.style_family == "club"
+    if is_club:
+        genre = (
+            "instrumental electronic"
+            if blueprint.vocal_mode == "instrumental"
+            else "electronic with vocals"
+        )
+        anchor = genre
+    else:
+        genre = (
+            "instrumental lo-fi"
+            if blueprint.vocal_mode == "instrumental"
+            else "lo-fi with vocals"
+        )
+        mood = _ENERGY_CAPTION_WORDS[blueprint.energy]
+        anchor = f"{mood} {genre}"
 
     seen: set[str] = set()
     pre_colon: list[str] = []
@@ -221,7 +234,7 @@ def _budget_core_tags(
             pre_colon.append(tag)
 
     vibe_mood = blueprint.vibe_mood.strip()
-    if vibe_mood:
+    if vibe_mood and not is_club:
         mood_key = vibe_mood.lower()
         if mood_key not in seen and mood_key != anchor.lower():
             seen.add(mood_key)
@@ -231,7 +244,14 @@ def _budget_core_tags(
     pre_colon.append(anchor)
 
     core_instruments: list[str] = []
-    for tag in _clean_items([blueprint.motif, blueprint.drum_feel, blueprint.bass_behavior]):
+    for tag in _clean_items(
+        [
+            blueprint.motif,
+            blueprint.drum_feel,
+            blueprint.bass_behavior,
+            *blueprint.sound_design_tags,
+        ]
+    ):
         key = tag.lower()
         if key not in seen:
             seen.add(key)
@@ -259,7 +279,7 @@ def _budget_core_tags(
         droppables.append((texture_phrase, "texture"))
 
     articulation = blueprint.vibe_articulation.strip()
-    if articulation and articulation.lower() not in seen:
+    if articulation and not is_club and articulation.lower() not in seen:
         seen.add(articulation.lower())
         droppables.append((articulation, "articulation"))
 
@@ -272,6 +292,7 @@ def _budget_core_tags(
     patina = blueprint.vibe_patina.strip()
     if (
         patina
+        and not is_club
         and patina.lower() not in seen
         and not _has_patina_conflict(existing_text, patina)
         and not (texture_phrase and _has_patina_conflict(texture_phrase, patina))
@@ -280,8 +301,9 @@ def _budget_core_tags(
         droppables.append((patina, "patina"))
 
     reserved_tempo = 1 if tempo_phrase else 0
+    max_tags = MAX_CLUB_CORE_TAGS if is_club else MAX_CORE_TAGS
     drop_order = ("patina", "space", "texture", "aux", "articulation", "pad_bed")
-    while len(pre_colon) + len(core_instruments) + len(droppables) + reserved_tempo > MAX_CORE_TAGS:
+    while len(pre_colon) + len(core_instruments) + len(droppables) + reserved_tempo > max_tags:
         dropped = False
         for kind in drop_order:
             for index in range(len(droppables) - 1, -1, -1):
@@ -300,21 +322,26 @@ def _budget_core_tags(
 
 def compose_local_prompt(blueprint: CompositionBlueprint) -> str:
     tempo_phrase = _qualitative_tempo(blueprint.tempo_bpm)
+    is_club = blueprint.style_family == "club"
     # Caption slots follow the community-validated order for ACE-Step:
     # genre/style tags, mood/instrumental anchor, lead instruments and vibe
-    # descriptors (capped at MAX_CORE_TAGS), qualitative tempo, smoothness pad
-    # bed, cleaned user atmosphere, focus, section, and positive continuity.
+    # descriptors (capped at MAX_CORE_TAGS / MAX_CLUB_CORE_TAGS), qualitative tempo,
+    # smoothness or club-mix feel, cleaned user atmosphere, focus, section, continuity.
     pre_colon, post_colon = _budget_core_tags(blueprint, tempo_phrase)
     style = ", ".join(pre_colon)
     parts = [f"{style}: {', '.join(post_colon)}" if post_colon else style]
     parts.append(tempo_phrase)
-    parts.append(_SMOOTHNESS_PHRASES.get(blueprint.energy, ""))
+    parts.append(
+        _CLUB_MIX_PHRASE if is_club else _SMOOTHNESS_PHRASES.get(blueprint.energy, "")
+    )
     if blueprint.quality_adjustments:
         parts.append(", ".join(blueprint.quality_adjustments))
     parts.append(_clean_user_atmosphere(blueprint.prompt))
-    parts.append(_FOCUS_CAPTION_PHRASES.get(blueprint.focus, ""))
+    if not is_club:
+        parts.append(_FOCUS_CAPTION_PHRASES.get(blueprint.focus, ""))
     parts.append(_SECTION_CAPTION_PHRASES.get(blueprint.section.strip(), ""))
-    parts.append(_continuity_phrase(blueprint))
+    if not is_club:
+        parts.append(_continuity_phrase(blueprint))
     return append_prompt_parts(parts)
 
 
@@ -344,14 +371,18 @@ def compose_instrumental_lyrics(
             energy=blueprint.energy.value,
             vector=vector,
             section=section,
+            style_family=blueprint.style_family,
+            sound_design_tags=tuple(blueprint.sound_design_tags),
         )
-    if duration_seconds is None:
+    if duration_seconds is None and blueprint.style_family != "club":
         return "[Instrumental]"
     return compose_section_arc_lyrics(
-        duration_seconds=int(duration_seconds),
+        duration_seconds=int(duration_seconds or 30),
         energy=blueprint.energy.value,
         vector=vector,
         section="",
+        style_family=blueprint.style_family,
+        sound_design_tags=tuple(blueprint.sound_design_tags),
     )
 
 

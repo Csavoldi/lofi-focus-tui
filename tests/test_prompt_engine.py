@@ -580,3 +580,54 @@ def test_compose_local_prompt_texture_respects_12_tag_budget():
     assert _count_core_tags(caption) <= MAX_CORE_TAGS
     # Texture phrase should be present (not dropped)
     assert "warm analog character" in caption
+
+
+def test_club_preset_and_glorpy_slang_suppress_lofi_guardrails_and_emit_drops():
+    plan = expand_preset(
+        make_request(
+            preset="experimental_bass",
+            vibe="glorpy",
+            style_tags=["lofi", "neo_soul"],
+            prompt="with alien froggy textures",
+            seed=7,
+        )
+    )
+    assert "sharp transients" not in plan.avoid_traits
+    assert "sudden drops" not in plan.avoid_traits
+
+    blueprint = create_blueprint(plan)
+    assert blueprint.style_family == "club"
+    assert blueprint.tempo_bpm >= 138
+
+    caption = compose_local_prompt(blueprint)
+    assert "instrumental electronic:" in caption
+    assert "instrumental lo-fi" not in caption
+    assert "sustained warm pad bed" not in caption
+    assert "unobtrusive and hypnotic" not in caption
+    assert "punchy club mix" in caption
+    assert "wet squelchy resonant low-pass filter bass" in caption
+    assert "glorpy" not in caption
+    assert "froggy" not in caption
+    assert "neo soul" not in caption
+    assert "with alien textures" in caption
+
+    lyrics = compose_instrumental_lyrics(blueprint, duration_seconds=60)
+    assert "[Build-Up" in lyrics
+    assert "[Drop" in lyrics
+    assert "[Breakdown" in lyrics
+
+
+def test_club_preset_keeps_explicit_club_style_tags():
+    plan = expand_preset(
+        make_request(
+            preset="uk_garage",
+            vibe="donky",
+            style_tags=["club", "sub_bass"],
+            seed=11,
+        )
+    )
+    blueprint = create_blueprint(plan)
+    caption = compose_local_prompt(blueprint)
+    assert "uk garage, 2-step garage, instrumental electronic:" in caption
+    assert "rubbery hollow FM donk bass" in caption
+    assert "sub bass" in caption

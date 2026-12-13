@@ -47,8 +47,8 @@ def test_vibe_vector_frozen():
 # ============================================================================
 
 
-def test_all_9_named_vibes_exist():
-    """Test that all 9 explicit vibe profiles are defined."""
+def test_all_named_vibes_exist():
+    """Test that all 21 explicit vibe profiles are defined."""
     expected = {
         "warm_nostalgia",
         "rainy_melancholy",
@@ -59,6 +59,18 @@ def test_all_9_named_vibes_exist():
         "neon_drive",
         "bittersweet_dusk",
         "weightless_cosmos",
+        "glorpy",
+        "wonky",
+        "wobbly",
+        "froggy",
+        "stanky",
+        "scrunchy",
+        "sludge",
+        "bouncy",
+        "bubbly",
+        "donky",
+        "rolling",
+        "acidic",
     }
     assert set(VIBE_PROFILES.keys()) == expected
 
@@ -819,3 +831,40 @@ def test_compose_boundary_duration_45_seconds():
     result_long = compose_section_arc_lyrics(45, "steady", v, section="")
     assert result_long != "[Instrumental]"
     assert "[Intro - " in result_long
+
+
+def test_club_slang_compiler_expands_strips_raw_slang_and_handles_negation():
+    from lofi_focus_tui.generation.vibe_engine import CLUB_VIBE_TIMBRES, SLANG_ALIASES
+
+    assert len(SLANG_ALIASES) >= 20
+    parsed = parse_vibe_text("super glorpy froggy bass")
+    assert parsed.is_club is True
+    assert "glorpy" in parsed.matched_terms
+    assert "froggy" in parsed.matched_terms
+    # Raw out-of-vocab slang words are stripped while synthesis phrases are attached
+    assert "glorpy" not in parsed.cleaned_prompt
+    assert "froggy" not in parsed.cleaned_prompt
+    assert any("wet squelchy" in tag for tag in parsed.sound_design_tags)
+    assert any("formant vowel" in tag for tag in parsed.sound_design_tags)
+
+    negated = parse_vibe_text("not glorpy bass")
+    assert negated.is_club is False
+    assert negated.sound_design_tags == ()
+    assert "glorpy" not in negated.cleaned_prompt
+
+    for vibe_name in CLUB_VIBE_TIMBRES:
+        solved = solve_musical_params(
+            vibe_name, "", "experimental_bass", "high", "coding", 42, (138, 146)
+        )
+        assert solved.is_club is True
+        assert solved.sound_design_tags == CLUB_VIBE_TIMBRES[vibe_name]
+        lyrics = compose_section_arc_lyrics(
+            60,
+            "high",
+            solved.vector,
+            style_family="club",
+            sound_design_tags=solved.sound_design_tags,
+        )
+        assert "[Build-Up" in lyrics
+        assert "[Drop" in lyrics
+        assert "[Second Drop" in lyrics

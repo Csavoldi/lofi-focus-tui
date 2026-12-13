@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 
 try:
     from enum import StrEnum
@@ -38,6 +38,10 @@ class MusicPresetValue(StrEnum):
     CITY_POP = "city_pop"
     BOOM_BAP = "boom_bap"
     PEACEFUL_PIANO = "peaceful_piano"
+    EXPERIMENTAL_BASS = "experimental_bass"
+    DEEP_DUBSTEP = "deep_dubstep"
+    BASS_HOUSE = "bass_house"
+    UK_GARAGE = "uk_garage"
 
 
 class StyleValue(StrEnum):
@@ -47,6 +51,8 @@ class StyleValue(StrEnum):
     JAZZ_VINYL = "jazz, vinyl"
     VINYL_DUST = "vinyl, dust"
     NEON_RETRO = "neon, retro"
+    CLUB_BASS = "club, sub_bass"
+    ACID_GLITCH = "acid, glitch"
 
 
 class VibeValue(StrEnum):
@@ -60,6 +66,18 @@ class VibeValue(StrEnum):
     NEON_DRIVE = "neon_drive"
     BITTERSWEET_DUSK = "bittersweet_dusk"
     WEIGHTLESS_COSMOS = "weightless_cosmos"
+    GLORPY = "glorpy"
+    WONKY = "wonky"
+    WOBBLY = "wobbly"
+    FROGGY = "froggy"
+    STANKY = "stanky"
+    SCRUNCHY = "scrunchy"
+    SLUDGE = "sludge"
+    BOUNCY = "bouncy"
+    BUBBLY = "bubbly"
+    DONKY = "donky"
+    ROLLING = "rolling"
+    ACIDIC = "acidic"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +108,9 @@ class PresetOption:
     # Texture cycler default: the starting texture when the user opens the
     # texture cycler without picking a value yet.
     default_texture: str = "clean"
+    # Production aesthetic family: focus presets use pad-bed/smooth rules;
+    # club presets unlock electronic bass/house drops and crisp transients.
+    style_family: Literal["focus", "club"] = "focus"
 
 
 OptionValue = TypeVar("OptionValue")
@@ -666,6 +687,246 @@ PRESET_OPTIONS = {
         ),
         TextureValue.ROOM_AIR,
     ),
+    MusicPresetValue.EXPERIMENTAL_BASS: PresetOption(
+        MusicPresetValue.EXPERIMENTAL_BASS,
+        "glorpy squelches, wonky halftime, elastic sub",
+        "dubstep, glitch hop",
+        (138, 146),
+        (
+            PresetVariant(
+                "wet squelchy FM synth lead",
+                "swung half-time glitch drums",
+                "rubbery pitch-bent sub bass",
+            ),
+            PresetVariant(
+                "wonky pitch-warped synth stabs",
+                "lopsided syncopated halftime beat",
+                "elastic modulating FM bass",
+            ),
+            PresetVariant(
+                "croaking comb-filter vowel synths",
+                "sparse half-time beat with metallic clanks",
+                "talking formant mid-bass",
+            ),
+            PresetVariant(
+                "sci-fi laser glitch fills",
+                "snappy crisp halftime break",
+                "heavy bouncy sub bass",
+            ),
+            PresetVariant(
+                "liquid formant sweep motif",
+                "off-kilter swung percussion loop",
+                "squelchy resonant low-pass bass",
+            ),
+            PresetVariant(
+                "swampy alien atmospheric pads",
+                "sluggish heavy halftime drums",
+                "syrupy detuned reese sub bass",
+            ),
+            PresetVariant(
+                "complextro micro-edit synth chops",
+                "tight glitch-hop halftime groove",
+                "crunchy wavefolded mid-bass",
+            ),
+            PresetVariant(
+                "rubbery elastic pitch-bend lead",
+                "bouncy syncopated halftime drums",
+                "wet bubbly filter-swept bass",
+            ),
+            PresetVariant(
+                "distorted neuro-reese texture swells",
+                "razor-sharp crisp halftime kit",
+                "morphing FM growl bass",
+            ),
+            PresetVariant(
+                "quirky alien synth bleeps",
+                "stuttering glitch percussion groove",
+                "deep LFO wobble sub bass",
+            ),
+        ),
+        TextureValue.CLEAN,
+        "club",
+    ),
+    MusicPresetValue.DEEP_DUBSTEP: PresetOption(
+        MusicPresetValue.DEEP_DUBSTEP,
+        "heavy wobble bass, dark sub, half-time snap",
+        "dubstep, grime",
+        (138, 144),
+        (
+            PresetVariant(
+                "dark atmospheric minor pads",
+                "crisp 140 half-time drum pocket",
+                "heavy LFO wobble sub bass",
+            ),
+            PresetVariant(
+                "gritty grime square-wave stabs",
+                "punchy half-time kick and snappy snare",
+                "saturated dirty mid-bass growls",
+            ),
+            PresetVariant(
+                "dubbed-out chord delay echoes",
+                "minimal deep 140 percussion",
+                "sub-heavy rolling reese bass",
+            ),
+            PresetVariant(
+                "metallic neuro resonance textures",
+                "tight crisp snare half-time groove",
+                "morphing filtered growl bass",
+            ),
+            PresetVariant(
+                "tense minor string drones",
+                "heavy swaggering half-time beat",
+                "deep resonant LFO wobble bass",
+            ),
+            PresetVariant(
+                "brooding atmospheric synth risers",
+                "raw punchy grime drum pattern",
+                "thick distorted sub-bass weight",
+            ),
+            PresetVariant(
+                "distorted FM growl riff",
+                "hard-hitting half-time dubstep beat",
+                "gritty saturated mid-bass",
+            ),
+            PresetVariant(
+                "hollow wooden percussion knocks",
+                "spacious tribal 140 half-time beat",
+                "deep dark sub-bass pressure",
+            ),
+            PresetVariant(
+                "industrial cold bell chimes",
+                "sparse crisp half-time rimshot beat",
+                "swampy low-mid reese bass",
+            ),
+            PresetVariant(
+                "dark brooding synth arpeggio",
+                "snappy grime-influenced half-time drums",
+                "sweeping low-pass wobble bass",
+            ),
+        ),
+        TextureValue.CLEAN,
+        "club",
+    ),
+    MusicPresetValue.BASS_HOUSE: PresetOption(
+        MusicPresetValue.BASS_HOUSE,
+        "bouncy sidechain bass, chunky stabs, club kick",
+        "bass house, tech house",
+        (124, 130),
+        (
+            PresetVariant(
+                "chunky analog synth stabs",
+                "tight four-on-the-floor club kick",
+                "bouncy elastic syncopated bassline",
+            ),
+            PresetVariant(
+                "squelchy 303 acid hook",
+                "driving four-on-the-floor with crisp offbeat hats",
+                "rolling 16th-note club bassline",
+            ),
+            PresetVariant(
+                "bright metallic FM chord hits",
+                "pumping sidechained house groove",
+                "chunky low-mid bassline",
+            ),
+            PresetVariant(
+                "rhythmic FM pluck riff",
+                "snappy club drums with shuffling shakers",
+                "slappy plucky sub-bass hits",
+            ),
+            PresetVariant(
+                "pitched rhythmic synth chops",
+                "energetic four-on-the-floor house kit",
+                "heavy sidechained bass groove",
+            ),
+            PresetVariant(
+                "classic rave organ chord stabs",
+                "tight punchy tech-house groove",
+                "bouncy rubbery club bassline",
+            ),
+            PresetVariant(
+                "warehouse filtered chord hits",
+                "hypnotic driving house kick and claps",
+                "deep rolling analog bassline",
+            ),
+            PresetVariant(
+                "crisp glitchy lead bleeps",
+                "sharp off-beat hi-hats over tight kick",
+                "squelchy modulated bass house synth",
+            ),
+            PresetVariant(
+                "brassy detuned synth stabs",
+                "muscular four-on-the-floor club beat",
+                "fat saturated analog bassline",
+            ),
+            PresetVariant(
+                "minimal tech-house vocal-like synth",
+                "clean crisp shuffling club percussion",
+                "tight pumping sidechain bass",
+            ),
+        ),
+        TextureValue.CLEAN,
+        "club",
+    ),
+    MusicPresetValue.UK_GARAGE: PresetOption(
+        MusicPresetValue.UK_GARAGE,
+        "donky FM bass, skippy 2-step, bubbly synths",
+        "uk garage, 2-step garage",
+        (130, 136),
+        (
+            PresetVariant(
+                "bubbly liquid filter-pluck synths",
+                "skippy swung 2-step UK garage drums",
+                "rubbery hollow FM donk bass",
+            ),
+            PresetVariant(
+                "chopped M1 organ chord stabs",
+                "shuffled 2-step beat with ghost hats",
+                "deep warped garage sub-bass",
+            ),
+            PresetVariant(
+                "glassy Rhodes UKG chord stabs",
+                "crisp swung 2-step percussion and rimshots",
+                "bouncing melodic donk bassline",
+            ),
+            PresetVariant(
+                "sparkly pitched synth chops",
+                "energetic skippy 2-step garage groove",
+                "warm warped reese bassline",
+            ),
+            PresetVariant(
+                "warm filtered garage chord hits",
+                "tight swung 2-step drums with shakers",
+                "hollow pitch-drop FM bass",
+            ),
+            PresetVariant(
+                "hollow resonant mallet plucks",
+                "bouncy UK garage beat with crisp snare",
+                "deep sliding sub bassline",
+            ),
+            PresetVariant(
+                "nocturnal electric-piano stabs",
+                "smooth shuffled 2-step drum pocket",
+                "plucky rubbery garage bass",
+            ),
+            PresetVariant(
+                "filtered lush pad chops",
+                "syncopated 2-step groove with crispy hats",
+                "heavy warped UKG sub-bass",
+            ),
+            PresetVariant(
+                "jazzy UKG chord flourishes",
+                "light swinging 2-step breakbeat",
+                "bubbly liquid bassline",
+            ),
+            PresetVariant(
+                "resonant bright synth chord hits",
+                "punchy skippy 2-step house crossover",
+                "tight elastic FM donk bass",
+            ),
+        ),
+        TextureValue.CLEAN,
+        "club",
+    ),
 }
 
 ENERGY_OPTIONS = {
@@ -707,6 +968,14 @@ STYLE_OPTIONS = {
     StyleValue.NEON_RETRO: DescribedOption(
         StyleValue.NEON_RETRO,
         "bright 80s sheen, nostalgic glow",
+    ),
+    StyleValue.CLUB_BASS: DescribedOption(
+        StyleValue.CLUB_BASS,
+        "punchy club mix, deep sub headroom",
+    ),
+    StyleValue.ACID_GLITCH: DescribedOption(
+        StyleValue.ACID_GLITCH,
+        "squelchy filter sweeps, glitchy percussion",
     ),
 }
 
@@ -750,6 +1019,54 @@ VIBE_OPTIONS = {
     VibeValue.WEIGHTLESS_COSMOS: DescribedOption(
         VibeValue.WEIGHTLESS_COSMOS,
         "vast slow horizon, crystalline ambient expanse",
+    ),
+    VibeValue.GLORPY: DescribedOption(
+        VibeValue.GLORPY,
+        "wet liquid FM squelches, rubbery pitch-bent sub",
+    ),
+    VibeValue.WONKY: DescribedOption(
+        VibeValue.WONKY,
+        "off-kilter swung bounce, eccentric pitch-warped stabs",
+    ),
+    VibeValue.WOBBLY: DescribedOption(
+        VibeValue.WOBBLY,
+        "heavy LFO-swept wobble bass, deep half-time weight",
+    ),
+    VibeValue.FROGGY: DescribedOption(
+        VibeValue.FROGGY,
+        "croaking comb-filter vowel bass, elastic yoinks",
+    ),
+    VibeValue.STANKY: DescribedOption(
+        VibeValue.STANKY,
+        "gritty saturated growls, filthy swaggering pocket",
+    ),
+    VibeValue.SCRUNCHY: DescribedOption(
+        VibeValue.SCRUNCHY,
+        "wavefolded bitcrushed bite, hyper-compressed crunch",
+    ),
+    VibeValue.SLUDGE: DescribedOption(
+        VibeValue.SLUDGE,
+        "thick swampy reese bass, syrupy heavy low-mid",
+    ),
+    VibeValue.BOUNCY: DescribedOption(
+        VibeValue.BOUNCY,
+        "elastic sidechained club bass, snappy syncopated lift",
+    ),
+    VibeValue.BUBBLY: DescribedOption(
+        VibeValue.BUBBLY,
+        "playful liquid filter plucks, effervescent groove",
+    ),
+    VibeValue.DONKY: DescribedOption(
+        VibeValue.DONKY,
+        "rubbery hollow UKG FM donk bass, skippy 2-step",
+    ),
+    VibeValue.ROLLING: DescribedOption(
+        VibeValue.ROLLING,
+        "relentless 16th-note galloping club bassline",
+    ),
+    VibeValue.ACIDIC: DescribedOption(
+        VibeValue.ACIDIC,
+        "twisting high-resonance 303 acid filter squelches",
     ),
 }
 

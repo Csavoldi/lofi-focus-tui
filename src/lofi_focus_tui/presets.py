@@ -16,7 +16,8 @@ def _tempo_range(base: tuple[int, int], energy: EnergyLevel) -> tuple[int, int]:
 
 
 def expand_preset(request: SessionRequest) -> SessionPlan:
-    tempo_range = _tempo_range(PRESET_OPTIONS[request.preset].tempo_range, request.energy)
+    preset_option = PRESET_OPTIONS[request.preset]
+    tempo_range = _tempo_range(preset_option.tempo_range, request.energy)
     avoid_traits = [tag.replace("_", " ") for tag in request.avoid_tags]
     legacy_vocal_tags = {"vocals", "no vocals"}
     avoid_traits = [
@@ -27,7 +28,8 @@ def expand_preset(request: SessionRequest) -> SessionPlan:
     ]
     if request.vocal_mode == "instrumental":
         avoid_traits.append("vocals")
-    avoid_traits.extend(["sharp transients", "sudden drops"])
+    if preset_option.style_family == "focus":
+        avoid_traits.extend(["sharp transients", "sudden drops"])
     seed = request.seed
     if seed is None:
         payload = "|".join([request.preset, str(request.duration_minutes), *request.style_tags])

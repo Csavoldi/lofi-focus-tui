@@ -100,16 +100,19 @@ def test_options_catalog_matches_python_sources(daemon):
         "coding",
         "wind_down",
     ]
-    assert len(options["preset"]) == 9
+    assert len(options["preset"]) == 13
     assert all(item["genre_tags"] and item["tempo_range"] for item in options["preset"])
+    preset_values = {item["value"] for item in options["preset"]}
+    assert {"experimental_bass", "deep_dubstep", "bass_house", "uk_garage"} <= preset_values
     assert [item["value"] for item in options["energy"]] == ["low", "steady", "high"]
-    assert len(options["style"]) == 6
+    assert len(options["style"]) == 8
     assert options["durations"] == [5, 25, 30, 45, 60, 90]
     assert len(options["themes"]) == 10
     vibe_values = [item["value"] for item in options["vibe"]]
     assert vibe_values[0] == "auto"
-    assert len(vibe_values) == 10
+    assert len(vibe_values) == 22
     assert "rainy_melancholy" in vibe_values
+    assert {"glorpy", "froggy", "donky", "bouncy"} <= set(vibe_values)
     master_values = [item["value"] for item in options["master"]]
     assert master_values == [
         "auto",
@@ -188,6 +191,18 @@ def test_start_accepts_vibe_and_invalid_vibe_rejected(daemon):
     body = json.loads(excinfo.value.read())
     assert body["ok"] is False
     assert "vibe" in body["error"].lower()
+
+
+def test_start_accepts_club_preset_and_slang_vibe(daemon):
+    base, _ = daemon
+    res = post(
+        base,
+        "/session/start",
+        start_payload(preset="experimental_bass", vibe="glorpy", prompt="with froggy yoinks"),
+    )
+    assert res["ok"] is True
+    wait_state(base, {"playing"})
+    post(base, "/session/stop")
 
 
 def test_start_accepts_master_profile_and_rejects_invalid(daemon):

@@ -27,6 +27,10 @@ def test_catalogs_expose_expected_values_and_descriptions():
         "city_pop",
         "boom_bap",
         "peaceful_piano",
+        "experimental_bass",
+        "deep_dubstep",
+        "bass_house",
+        "uk_garage",
     }
     assert set(ENERGY_OPTIONS) == set(EnergyLevel)
     assert set(STYLE_OPTIONS) == {
@@ -36,12 +40,14 @@ def test_catalogs_expose_expected_values_and_descriptions():
         "jazz, vinyl",
         "vinyl, dust",
         "neon, retro",
+        "club, sub_bass",
+        "acid, glitch",
     }
 
     assert len(FOCUS_OPTIONS) == 4
-    assert len(PRESET_OPTIONS) == 9
+    assert len(PRESET_OPTIONS) == 13
     assert len(ENERGY_OPTIONS) == 3
-    assert len(STYLE_OPTIONS) == 6
+    assert len(STYLE_OPTIONS) == 8
     for catalog in (FOCUS_OPTIONS, PRESET_OPTIONS, ENERGY_OPTIONS, STYLE_OPTIONS):
         assert all(option.description for option in catalog.values())
 
@@ -77,6 +83,10 @@ def test_catalog_descriptions_are_exact():
         "city_pop": "funky bass, bright keys, 80s sheen",
         "boom_bap": "gritty breaks, sampled chops, vinyl grit",
         "peaceful_piano": "felt piano, dreamy pads, near-weightless",
+        "experimental_bass": "glorpy squelches, wonky halftime, elastic sub",
+        "deep_dubstep": "heavy wobble bass, dark sub, half-time snap",
+        "bass_house": "bouncy sidechain bass, chunky stabs, club kick",
+        "uk_garage": "donky FM bass, skippy 2-step, bubbly synths",
     }
     assert {
         value: option.description for value, option in ENERGY_OPTIONS.items()
@@ -94,6 +104,8 @@ def test_catalog_descriptions_are_exact():
         "jazz, vinyl": "brushed, tactile, lightly swinging texture",
         "vinyl, dust": "crackly, gritty beattape texture",
         "neon, retro": "bright 80s sheen, nostalgic glow",
+        "club, sub_bass": "punchy club mix, deep sub headroom",
+        "acid, glitch": "squelchy filter sweeps, glitchy percussion",
     }
 
 
@@ -128,9 +140,7 @@ def test_every_preset_offers_ten_distinct_variants():
 
 
 def test_preset_variant_pools_are_exact():
-    assert {
-        value: option.variants for value, option in PRESET_OPTIONS.items()
-    } == {
+    expected_focus_pools = {
         "classic_lofi": (
             PresetVariant(
                 "dusty electric-piano figure",
@@ -600,6 +610,18 @@ def test_preset_variant_pools_are_exact():
             ),
         ),
     }
+    assert {
+        value: PRESET_OPTIONS[value].variants for value in expected_focus_pools
+    } == expected_focus_pools
+
+
+def test_club_presets_mark_style_family_and_distinct_variants():
+    club_presets = {"experimental_bass", "deep_dubstep", "bass_house", "uk_garage"}
+    for value, option in PRESET_OPTIONS.items():
+        if value in club_presets:
+            assert option.style_family == "club"
+        else:
+            assert option.style_family == "focus"
 
 
 def test_every_music_preset_carries_a_tempo_range():
@@ -613,6 +635,10 @@ def test_every_music_preset_carries_a_tempo_range():
         "city_pop": (100, 115),
         "boom_bap": (75, 95),
         "peaceful_piano": (60, 75),
+        "experimental_bass": (138, 146),
+        "deep_dubstep": (138, 144),
+        "bass_house": (124, 130),
+        "uk_garage": (130, 136),
     }
     assert {
         value: option.tempo_range for value, option in PRESET_OPTIONS.items()
@@ -630,6 +656,10 @@ def test_every_music_preset_names_its_genre_for_the_caption():
         "city_pop": "city pop",
         "boom_bap": "boom bap hip hop",
         "peaceful_piano": "peaceful piano",
+        "experimental_bass": "dubstep, glitch hop",
+        "deep_dubstep": "dubstep, grime",
+        "bass_house": "bass house, tech house",
+        "uk_garage": "uk garage, 2-step garage",
     }
     assert {
         value: option.genre_tags for value, option in PRESET_OPTIONS.items()
@@ -650,6 +680,18 @@ def test_vibe_options_expose_exact_values_and_descriptions():
         "neon_drive": "crisp nocturnal pulse, electric retro sheen",
         "bittersweet_dusk": "wistful twilight chords, tender resolve",
         "weightless_cosmos": "vast slow horizon, crystalline ambient expanse",
+        "glorpy": "wet liquid FM squelches, rubbery pitch-bent sub",
+        "wonky": "off-kilter swung bounce, eccentric pitch-warped stabs",
+        "wobbly": "heavy LFO-swept wobble bass, deep half-time weight",
+        "froggy": "croaking comb-filter vowel bass, elastic yoinks",
+        "stanky": "gritty saturated growls, filthy swaggering pocket",
+        "scrunchy": "wavefolded bitcrushed bite, hyper-compressed crunch",
+        "sludge": "thick swampy reese bass, syrupy heavy low-mid",
+        "bouncy": "elastic sidechained club bass, snappy syncopated lift",
+        "bubbly": "playful liquid filter plucks, effervescent groove",
+        "donky": "rubbery hollow UKG FM donk bass, skippy 2-step",
+        "rolling": "relentless 16th-note galloping club bassline",
+        "acidic": "twisting high-resonance 303 acid filter squelches",
     }
 
 
@@ -665,6 +707,18 @@ def test_vibe_value_enum_matches_vibe_options():
         "neon_drive",
         "bittersweet_dusk",
         "weightless_cosmos",
+        "glorpy",
+        "wonky",
+        "wobbly",
+        "froggy",
+        "stanky",
+        "scrunchy",
+        "sludge",
+        "bouncy",
+        "bubbly",
+        "donky",
+        "rolling",
+        "acidic",
     }
     assert set(VIBE_OPTIONS) == set(VibeValue)
     for value, option in VIBE_OPTIONS.items():
@@ -806,6 +860,10 @@ def test_preset_default_textures_are_exact():
         "city_pop": TextureValue.CLEAN,
         "boom_bap": TextureValue.VINYL_CRACKLE,
         "peaceful_piano": TextureValue.ROOM_AIR,
+        "experimental_bass": TextureValue.CLEAN,
+        "deep_dubstep": TextureValue.CLEAN,
+        "bass_house": TextureValue.CLEAN,
+        "uk_garage": TextureValue.CLEAN,
     }
 
 

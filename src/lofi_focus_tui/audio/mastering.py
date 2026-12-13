@@ -267,7 +267,15 @@ def resolve_mastering_profile(
         "ambient_tape",
     ):
         return "warm_tape"
-    if preset_norm in ("lofi_house", "synthwave", "city_pop"):
+    if preset_norm in (
+        "lofi_house",
+        "synthwave",
+        "city_pop",
+        "experimental_bass",
+        "deep_dubstep",
+        "bass_house",
+        "uk_garage",
+    ):
         return "punchy"
     if texture_norm == "clean" or preset_norm == "peaceful_piano":
         return "clean"

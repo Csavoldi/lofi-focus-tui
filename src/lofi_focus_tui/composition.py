@@ -30,6 +30,9 @@ def _resolve_texture(requested: str | None, preset_default: str) -> str:
     return "clean"
 
 
+_DEFAULT_LOFI_STYLE_TRAITS = frozenset({"lofi", "neo soul"})
+
+
 def create_blueprint(plan: SessionPlan) -> CompositionBlueprint:
     focus = FOCUS_OPTIONS[plan.focus]
     preset = PRESET_OPTIONS[plan.preset]
@@ -62,8 +65,16 @@ def create_blueprint(plan: SessionPlan) -> CompositionBlueprint:
         tempo_range=plan.tempo_range,
         style_tags=plan.style_traits,
     )
+    is_club = (preset.style_family == "club") or solved.is_club
     texture_layers = list(plan.style_traits)
-    if BED_TEXTURE_LAYER not in texture_layers:
+    if is_club:
+        if texture_layers and all(
+            trait.strip().lower() in _DEFAULT_LOFI_STYLE_TRAITS for trait in texture_layers
+        ):
+            # Suppress the TUI's default lo-fi focus style tags on club/dubstep sessions
+            # unless the user picked an explicit non-lofi style like "club, sub_bass".
+            texture_layers = []
+    elif BED_TEXTURE_LAYER not in texture_layers:
         texture_layers.append(BED_TEXTURE_LAYER)
 
     return CompositionBlueprint(
@@ -99,6 +110,8 @@ def create_blueprint(plan: SessionPlan) -> CompositionBlueprint:
         keys_choice=keys_choice,
         drums_choice=drums_choice,
         bass_choice=bass_choice,
+        style_family="club" if is_club else "focus",
+        sound_design_tags=list(solved.sound_design_tags),
     )
 
 
