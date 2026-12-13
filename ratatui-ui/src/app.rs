@@ -143,6 +143,16 @@ pub enum SettingField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportAction {
+    Restart,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Export,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickTarget {
     Setting(SettingField),
     SettingPrev(SettingField),
@@ -160,6 +170,7 @@ pub enum ClickTarget {
     ModalSkinRow(usize),
     ModalRerunDuration(i32),
     OpenSkins,
+    Transport(TransportAction),
     PlayNext,
     CancelGeneration,
 }
@@ -660,6 +671,16 @@ impl App {
             KeyCode::Char('y') => self.open_rerun(tx),
             KeyCode::Char('g') => self.open_extend(tx),
             KeyCode::Char('k') => self.open_skins(tx),
+            KeyCode::Char('C') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.classic_chrome = !self.classic_chrome;
+                self.toast(
+                    format!(
+                        "classic chrome: {}",
+                        if self.classic_chrome { "on" } else { "off" }
+                    ),
+                    ToastKind::Info,
+                );
+            }
             KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
             _ => {}
         }
@@ -855,6 +876,9 @@ impl App {
                             self.on_key(KeyEvent::from(KeyCode::Char(ch)), tx);
                         }
                         ClickTarget::OpenSkins => self.open_skins(tx),
+                        ClickTarget::Transport(action) => {
+                            self.dispatch_transport(action, tx);
+                        }
                         ClickTarget::PlayNext => self.send(tx, Command::PlayNext),
                         ClickTarget::CancelGeneration => self.send(tx, Command::CancelGeneration),
                         ClickTarget::ModalBackdrop
@@ -1230,6 +1254,30 @@ impl App {
             .nth(char_idx)
             .map(|(idx, _)| idx)
             .unwrap_or(self.skin_import_draft.len())
+    }
+
+    /// Classic transport strip dispatch: mirrors the key bindings for the
+    /// Winamp-style buttons rendered when classic chrome is active.
+    fn dispatch_transport(&mut self, action: TransportAction, tx: &Sender<Command>) {
+        match action {
+            TransportAction::Restart => self.send(tx, Command::Restart),
+            TransportAction::Play => match self.status.state.as_str() {
+                "paused" => self.send(tx, Command::Resume),
+                "ready" | "playing" => self.send(tx, Command::Restart),
+                _ => {
+                    let payload = self.start_payload();
+                    self.send(tx, Command::Start(payload));
+                }
+            },
+            TransportAction::Pause => self.send(tx, Command::Pause),
+            TransportAction::Stop => self.send(tx, Command::Stop),
+            TransportAction::Next => self.send(tx, Command::PlayNext),
+            TransportAction::Export => {
+                self.export_draft = EXPORT_DEFAULT_DIR.to_string();
+                self.export_cursor = EXPORT_DEFAULT_DIR.chars().count();
+                self.modal = Modal::Export;
+            }
+        }
     }
 
     fn on_export_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
@@ -2091,5 +2139,62 @@ pub(crate) mod tests {
         assert_eq!(app.active_skin_name(), "Alpha");
         app.active_skin_id = "wsz:missing".to_string();
         assert_eq!(app.active_skin_name(), app.theme_name());
+    }
+
+    #[test]
+    fn capital_c_toggles_classic_chrome() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert!(!app.classic_chrome);
+        app.on_key(key(KeyCode::Char('C')), &tx);
+        assert!(app.classic_chrome);
+        assert!(app
+            .toasts
+            .iter()
+            .any(|t| t.msg.contains("classic chrome: on")));
+        app.on_key(key(KeyCode::Char('C')), &tx);
+        assert!(!app.classic_chrome);
+        // Ctrl+'C' must not toggle (reserved for future copy semantics)
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(!app.classic_chrome);
+    }
+
+    #[test]
+    fn transport_clicks_dispatch_commands() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.classic_chrome = true;
+        render_for_test(&mut app);
+
+        let click = |app: &mut App, action: TransportAction, tx: &Sender<Command>| {
+            let (x, y) = region_center(app, ClickTarget::Transport(action));
+            app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), x, y), tx);
+        };
+
+        // paused → Play resumes
+        app.status.state = "paused".to_string();
+        click(&mut app, TransportAction::Play, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Resume)));
+
+        // ready → Play restarts
+        app.status.state = "ready".to_string();
+        click(&mut app, TransportAction::Play, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Restart)));
+
+        click(&mut app, TransportAction::Restart, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Restart)));
+        click(&mut app, TransportAction::Pause, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Pause)));
+        click(&mut app, TransportAction::Stop, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
+        click(&mut app, TransportAction::Next, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::PlayNext)));
+
+        // ^ mirrors the 'e' export modal
+        click(&mut app, TransportAction::Export, &tx);
+        assert!(matches!(app.modal, Modal::Export));
     }
 }

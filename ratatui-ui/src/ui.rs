@@ -12,6 +12,7 @@ use crate::app::{
     App, ClickTarget, HistoryAction, HitRegion, Modal, SettingField, ToastKind, VizMode, EQ_BARS,
     EXPORT_DEFAULT_DIR,
 };
+use crate::app::TransportAction;
 use crate::theme::{Palette, VisPalette};
 
 const EQ_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -70,6 +71,27 @@ fn push_hit(hit_map: &mut Vec<HitRegion>, rect: Rect, target: ClickTarget) {
 }
 
 fn render_base(frame: &mut Frame, app: &mut App, area: Rect) {
+    let middle_constraints = [Constraint::Percentage(58), Constraint::Percentage(42)];
+    if app.classic_chrome {
+        let chunks = Layout::vertical([
+            Constraint::Length(1), // header
+            Constraint::Length(7), // now playing
+            Constraint::Min(5),    // session | recent
+            Constraint::Length(1), // toast line
+            Constraint::Length(1), // transport strip
+            Constraint::Length(2), // keybar
+        ])
+        .split(area);
+        render_header(frame, app, chunks[0]);
+        render_now_playing(frame, app, chunks[1]);
+        let middle = Layout::horizontal(middle_constraints).split(chunks[2]);
+        render_session(frame, app, middle[0]);
+        render_recent(frame, app, middle[1]);
+        render_toast_line(frame, app, chunks[3]);
+        render_transport_strip(frame, app, chunks[4]);
+        render_keybar(frame, app, chunks[5]);
+        return;
+    }
     let chunks = Layout::vertical([
         Constraint::Length(1), // header
         Constraint::Length(7), // now playing
@@ -81,8 +103,7 @@ fn render_base(frame: &mut Frame, app: &mut App, area: Rect) {
 
     render_header(frame, app, chunks[0]);
     render_now_playing(frame, app, chunks[1]);
-    let middle =
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).split(chunks[2]);
+    let middle = Layout::horizontal(middle_constraints).split(chunks[2]);
     render_session(frame, app, middle[0]);
     render_recent(frame, app, middle[1]);
     render_toast_line(frame, app, chunks[3]);
@@ -115,6 +136,12 @@ fn inner_rect(area: Rect) -> Rect {
 
 fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
     let palette = app.palette;
+    if app.classic_chrome {
+        if let Some(bg) = palette.panel_bg.or(palette.selected_bg) {
+            let bar = Block::new().style(Style::new().bg(bg));
+            frame.render_widget(bar, area);
+        }
+    }
     let skin_name = app.active_skin_name();
     let left = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -185,7 +212,7 @@ fn render_now_playing(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = inner_rect(area);
     let rows = Layout::vertical([Constraint::Length(1); 5]).split(inner);
 
-    frame.render_widget(track_line(app), rows[0]);
+    frame.render_widget(track_line(app, rows[0].width as usize), rows[0]);
     push_hit(&mut app.hit_map, rows[0], ClickTarget::TrackToggle);
 
     frame.render_widget(Paragraph::new(eq_line(app, rows[1].width as usize)), rows[1]);
@@ -332,7 +359,55 @@ fn render_message_or_queue_row(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-fn track_line(app: &App) -> Paragraph<'static> {
+/// Scrolling-title helper: returns `text` when it fits `width`, otherwise a
+/// window that scrolls at 4 chars/second through `text` plus a 6-space gap.
+fn marquee_text(text: &str, width: usize, now: f64) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if width == 0 || chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    let gap = 6usize;
+    let padded_len = chars.len() + gap;
+    let offset = ((now * 4.0) as usize) % padded_len;
+    let mut padded = chars.clone();
+    padded.extend(std::iter::repeat(' ').take(gap));
+    (0..width)
+        .map(|i| padded[(offset + i) % padded_len])
+        .collect()
+}
+
+/// Classic segmented clock: position and duration as background-filled
+/// segments separated by a slash; `--:--` placeholders without a duration.
+fn segmented_time_line(pos: f64, dur: f64, palette: Palette) -> Line<'static> {
+    let pos_s = if dur > 0.0 {
+        clock(pos)
+    } else {
+        "--:--".to_string()
+    };
+    let dur_s = if dur > 0.0 {
+        clock(dur)
+    } else {
+        "--:--".to_string()
+    };
+    Line::from(vec![
+        Span::styled(format!(" {pos_s} "), segment_style(palette)),
+        Span::styled(" / ", Style::new().fg(palette.label)),
+        Span::styled(format!(" {dur_s} "), segment_style(palette)),
+    ])
+}
+
+fn segment_style(palette: Palette) -> Style {
+    let mut style = Style::new().fg(palette.value);
+    if let Some(bg) = palette.panel_bg.or(palette.selected_bg) {
+        style = style.bg(bg);
+    }
+    style
+}
+
+fn track_line(app: &App, width: usize) -> Paragraph<'static> {
     let palette = app.palette;
     let pick = |items: &Vec<crate::api::OptionItem>, idx: usize| -> String {
         items
@@ -348,6 +423,22 @@ fn track_line(app: &App) -> Paragraph<'static> {
         .get(app.sel.duration)
         .copied()
         .unwrap_or(0);
+    if app.classic_chrome {
+        let content = format!(
+            "{preset} · {focus} · {duration} min · {}",
+            app.vocal_mode.as_str()
+        );
+        let scrolled = marquee_text(&content, width.saturating_sub(2), app.now());
+        return Paragraph::new(Line::from(vec![
+            Span::styled(
+                "♪ ",
+                Style::new()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(scrolled, Style::new().fg(palette.value)),
+        ]));
+    }
     Paragraph::new(Line::from(vec![
         Span::styled("♪ ", Style::new().fg(palette.accent)),
         Span::styled(
@@ -913,6 +1004,83 @@ fn render_toast_line(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(truncate(&toast.msg, area.width as usize), Style::new().fg(color)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
+}
+
+const TRANSPORT_BUTTONS: [(&str, TransportAction); 6] = [
+    (" |< ", TransportAction::Restart),
+    (" >  ", TransportAction::Play),
+    (" || ", TransportAction::Pause),
+    (" [] ", TransportAction::Stop),
+    (" >| ", TransportAction::Next),
+    (" ^  ", TransportAction::Export),
+];
+
+/// Classic Winamp transport strip: segmented clock, six clickable buttons,
+/// and the 48 kHz / STEREO pills. Rendered only when classic chrome is on.
+fn render_transport_strip(frame: &mut Frame, app: &mut App, area: Rect) {
+    let palette = app.palette;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut col = area.x;
+    let right_edge = area.x + area.width;
+
+    let (pos_s, dur_s) = if app.status.duration_seconds > 0.0 {
+        (
+            clock(app.display_position()),
+            clock(app.status.duration_seconds),
+        )
+    } else {
+        ("--:--".to_string(), "--:--".to_string())
+    };
+    spans.push(Span::styled(format!(" {pos_s} "), segment_style(palette)));
+    col += pos_s.chars().count() as u16 + 2;
+    spans.push(Span::styled(" / ", Style::new().fg(palette.label)));
+    col += 3;
+    spans.push(Span::styled(format!(" {dur_s} "), segment_style(palette)));
+    col += dur_s.chars().count() as u16 + 2;
+    spans.push(Span::styled("   ", Style::new()));
+    col += 3;
+
+    for (label, action) in TRANSPORT_BUTTONS {
+        let text = format!("[{label}]");
+        let hovered = app.hover == Some(ClickTarget::Transport(action));
+        let style = if hovered {
+            Style::new()
+                .fg(palette.value)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(palette.accent)
+        };
+        if col < right_edge {
+            push_hit(
+                &mut app.hit_map,
+                Rect {
+                    x: col,
+                    y: area.y,
+                    width: text.chars().count() as u16,
+                    height: 1,
+                },
+                ClickTarget::Transport(action),
+            );
+        }
+        spans.push(Span::styled(text, style));
+        col += 7;
+    }
+
+    let pill = |s: &str| -> Span<'static> {
+        let mut style = Style::new().fg(palette.label);
+        if let Some(bg) = palette.panel_bg.or(palette.selected_bg) {
+            style = style.bg(bg);
+        }
+        Span::styled(format!(" {s} "), style)
+    };
+    spans.push(Span::styled("   ", Style::new()));
+    spans.push(pill("48 kHz"));
+    spans.push(pill("STEREO"));
+
+    frame.render_widget(
+        Paragraph::new(truncate_line(Line::from(spans), area.width as usize)),
+        area,
+    );
 }
 
 fn render_keybar(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -1609,5 +1777,73 @@ mod tests {
         let joined = lines.iter().map(line_text).collect::<String>();
         assert!(joined.contains("/tmp/x.wsz"));
         assert!(joined.contains("> "));
+    }
+
+    fn render_app(app: &mut App) {
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+    }
+
+    #[test]
+    fn marquee_text_fits_scrolls_and_wraps() {
+        // fits → unchanged
+        assert_eq!(marquee_text("abcdef", 10, 0.0), "abcdef");
+        // scrolls from offset 0
+        assert_eq!(marquee_text("abcdef", 3, 0.0), "abc");
+        // offset (0.5s * 4) % (6+6 gap) = 2 → "cde"
+        assert_eq!(marquee_text("abcdef", 3, 0.5), "cde");
+        // offset (2.25s * 4) % (5+6 gap) = 9 → wraps through the gap: "  ab"
+        assert_eq!(marquee_text("abcde", 4, 2.25), "  ab");
+        // degenerate widths
+        assert_eq!(marquee_text("abc", 0, 0.0), "");
+        assert_eq!(marquee_text("", 4, 0.0), "");
+    }
+
+    #[test]
+    fn segmented_time_line_renders_clock_segments() {
+        let app = crate::app::tests::test_app();
+        let mut palette = app.palette;
+        palette.panel_bg = Some(ratatui::style::Color::Rgb(10, 20, 30));
+        let line = segmented_time_line(65.0, 180.0, palette);
+        let texts: Vec<&str> = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(texts[0], " 1:05 ");
+        assert_eq!(texts[1], " / ");
+        assert_eq!(texts[2], " 3:00 ");
+        assert_eq!(line.spans[0].style.bg, Some(ratatui::style::Color::Rgb(10, 20, 30)));
+        assert_eq!(line.spans[2].style.bg, Some(ratatui::style::Color::Rgb(10, 20, 30)));
+        // no duration → placeholder segments
+        let line2 = segmented_time_line(0.0, 0.0, palette);
+        let t2: Vec<&str> = line2.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(t2[0], " --:-- ");
+        assert_eq!(t2[2], " --:-- ");
+    }
+
+    #[test]
+    fn transport_strip_renders_hits_only_in_classic_mode() {
+        let mut app = crate::app::tests::test_app();
+        render_app(&mut app);
+        assert!(
+            !app.hit_map
+                .iter()
+                .any(|r| matches!(r.target, ClickTarget::Transport(_)))
+        );
+        app.classic_chrome = true;
+        render_app(&mut app);
+        for action in [
+            TransportAction::Restart,
+            TransportAction::Play,
+            TransportAction::Pause,
+            TransportAction::Stop,
+            TransportAction::Next,
+            TransportAction::Export,
+        ] {
+            assert!(
+                app.hit_map
+                    .iter()
+                    .any(|r| r.target == ClickTarget::Transport(action)),
+                "missing hit target for {action:?}"
+            );
+        }
     }
 }
