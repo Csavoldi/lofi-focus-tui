@@ -338,6 +338,19 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
                 }
                 Err(err) => InMsg::Toast(format!("skin import failed: {err}"), ToastKind::Err),
             },
+            Command::MuseumSearch(query) => match api.museum_search(&query, 20) {
+                Ok(hits) => InMsg::SkinsSearched(query, hits),
+                Err(err) => InMsg::Toast(format!("museum search failed: {err}"), ToastKind::Err),
+            },
+            Command::MuseumInstall(md5) => match api.museum_install(&md5) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin install failed: {err}"), ToastKind::Err),
+            },
         };
         let _ = tx.send(message);
         let _ = tx.send(InMsg::Idle);
@@ -413,6 +426,7 @@ fn run(
                 InMsg::Status(Err(err)) => app.status_err(err),
                 InMsg::Records(records) => app.records = records,
                 InMsg::Skins(skins, active) => app.apply_skins(skins, active),
+                InMsg::SkinsSearched(query, hits) => app.apply_skin_search(query, hits),
                 InMsg::SkinApplied(skin) => app.apply_skin(&skin, true),
                 InMsg::Toast(msg, kind) => app.toast(msg, kind),
                 InMsg::RerunApplied(request) => app.apply_rerun_request(&request),

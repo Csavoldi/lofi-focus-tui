@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Position, Rect};
 use serde_json::{json, Value};
 
-use crate::api::{AudioMeter, OptionItem, OptionsPayload, Record, SkinEntry, Status};
+use crate::api::{AudioMeter, MuseumHit, OptionItem, OptionsPayload, Record, SkinEntry, Status};
 use crate::theme::{Palette, VisPalette};
 
 pub const EQ_BARS: usize = 96;
@@ -114,6 +114,8 @@ pub enum Command {
     RefreshSkins,
     SelectSkin(String),
     ImportSkin(String),
+    MuseumSearch(String),
+    MuseumInstall(String),
 }
 
 #[derive(Debug)]
@@ -124,6 +126,7 @@ pub enum InMsg {
     RerunApplied(Value),
     FavoriteToggled(bool),
     Skins(Vec<SkinEntry>, String),
+    SkinsSearched(String, Vec<MuseumHit>),
     SkinApplied(SkinEntry),
     Idle,
 }
@@ -168,6 +171,7 @@ pub enum ClickTarget {
     ModalBody,
     ModalHistoryRow(usize),
     ModalSkinRow(usize),
+    ModalSkinSearchRow(usize),
     ModalRerunDuration(i32),
     OpenSkins,
     Transport(TransportAction),
@@ -229,6 +233,11 @@ pub struct App {
     pub skin_importing: bool,
     pub skin_import_draft: String,
     pub skin_import_cursor: usize,
+    pub skin_searching: bool,
+    pub skin_search_query: String,
+    pub skin_search_cursor: usize,
+    pub skin_search_results: Vec<MuseumHit>,
+    pub skin_searched_query: String,
     last_state: String,
     last_queued_id: Option<String>,
 }
@@ -282,6 +291,11 @@ impl App {
             skin_importing: false,
             skin_import_draft: String::new(),
             skin_import_cursor: 0,
+            skin_searching: false,
+            skin_search_query: String::new(),
+            skin_search_cursor: 0,
+            skin_search_results: Vec::new(),
+            skin_searched_query: String::new(),
             last_state: String::new(),
             last_queued_id: None,
         }
@@ -756,6 +770,15 @@ impl App {
                             }
                         }
                     }
+                    Some(ClickTarget::ModalSkinSearchRow(idx)) => {
+                        if let Modal::Skins { .. } = self.modal {
+                            if let Some(hit) = self.skin_search_results.get(idx).cloned() {
+                                self.modal = Modal::None;
+                                self.skin_searching = false;
+                                self.send(tx, Command::MuseumInstall(hit.md5));
+                            }
+                        }
+                    }
                     Some(ClickTarget::ModalBody) => {}
                     _ => {
                         self.modal = Modal::None;
@@ -885,6 +908,7 @@ impl App {
                         | ClickTarget::ModalBody
                         | ClickTarget::ModalHistoryRow(_)
                         | ClickTarget::ModalSkinRow(_)
+                        | ClickTarget::ModalSkinSearchRow(_)
                         | ClickTarget::ModalRerunDuration(_) => {}
                     }
                 }
@@ -1108,6 +1132,11 @@ impl App {
             .unwrap_or(0);
         self.modal = Modal::Skins { idx, scroll: 0 };
         self.skin_importing = false;
+        self.skin_searching = false;
+        self.skin_search_query.clear();
+        self.skin_search_cursor = 0;
+        self.skin_search_results.clear();
+        self.skin_searched_query.clear();
         self.send(tx, Command::RefreshSkins);
     }
 
@@ -1143,6 +1172,20 @@ impl App {
         }
     }
 
+    /// Museum search results: park the cursor on the first row. A response
+    /// that lands after search mode closed is stale and dropped.
+    pub fn apply_skin_search(&mut self, query: String, results: Vec<MuseumHit>) {
+        if !self.skin_searching {
+            return;
+        }
+        self.skin_search_results = results;
+        self.skin_searched_query = query;
+        // results may land while the user keeps editing: park the caret at
+        // the end of the current draft so further typing appends
+        self.skin_search_cursor = self.skin_search_query.chars().count();
+        self.modal = Modal::Skins { idx: 0, scroll: 0 };
+    }
+
     /// Header label: the active skin's name, or the current theme when none.
     pub fn active_skin_name(&self) -> String {
         if self.active_skin_id.is_empty() {
@@ -1156,6 +1199,10 @@ impl App {
     }
 
     fn on_skins_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        if self.skin_searching {
+            self.on_skin_search_key(key, tx);
+            return;
+        }
         if self.skin_importing {
             self.on_skin_import_key(key, tx);
             return;
@@ -1194,8 +1241,100 @@ impl App {
                 self.skin_import_draft.clear();
                 self.skin_import_cursor = 0;
             }
+            KeyCode::Char('s') => {
+                self.skin_searching = true;
+                self.skin_search_query.clear();
+                self.skin_search_cursor = 0;
+                self.skin_search_results.clear();
+                self.skin_searched_query.clear();
+            }
             _ => {}
         }
+    }
+
+    /// Museum search mode keys: free text in, install on Enter, Esc back to
+    /// the list. Up/Down browse results exactly like the list mode.
+    fn on_skin_search_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
+        match key.code {
+            KeyCode::Esc => {
+                self.skin_searching = false;
+                self.skin_search_query.clear();
+                self.skin_search_cursor = 0;
+                self.skin_search_results.clear();
+                self.skin_searched_query.clear();
+            }
+            KeyCode::Enter => {
+                let query = self.skin_search_query.trim().to_string();
+                if query.is_empty() {
+                    self.toast("search query is empty", ToastKind::Err);
+                    return;
+                }
+                let highlighted = match self.modal {
+                    Modal::Skins { idx, .. } => idx,
+                    _ => 0,
+                };
+                if !self.skin_search_results.is_empty() && query == self.skin_searched_query {
+                    if let Some(hit) = self.skin_search_results.get(highlighted).cloned() {
+                        self.modal = Modal::None;
+                        self.skin_searching = false;
+                        self.send(tx, Command::MuseumInstall(hit.md5));
+                    }
+                } else {
+                    self.send(tx, Command::MuseumSearch(query));
+                }
+            }
+            KeyCode::Up => {
+                if let Modal::Skins { idx, .. } = self.modal {
+                    let next = idx.saturating_sub(1);
+                    self.modal = Modal::Skins { idx: next, scroll: next };
+                }
+            }
+            KeyCode::Down => {
+                if let Modal::Skins { idx, .. } = self.modal {
+                    let next = (idx + 1).min(self.skin_search_results.len().saturating_sub(1));
+                    self.modal = Modal::Skins { idx: next, scroll: next };
+                }
+            }
+            KeyCode::Backspace => {
+                if self.skin_search_cursor > 0 {
+                    let byte = self.skin_search_byte_index(self.skin_search_cursor - 1);
+                    self.skin_search_query.remove(byte);
+                    self.skin_search_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if self.skin_search_cursor < self.skin_search_query.chars().count() {
+                    let byte = self.skin_search_byte_index(self.skin_search_cursor);
+                    self.skin_search_query.remove(byte);
+                }
+            }
+            KeyCode::Left => {
+                self.skin_search_cursor = self.skin_search_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                if self.skin_search_cursor < self.skin_search_query.chars().count() {
+                    self.skin_search_cursor += 1;
+                }
+            }
+            KeyCode::Char(c) => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.skin_search_query.chars().count() < 256
+                {
+                    let byte = self.skin_search_byte_index(self.skin_search_cursor);
+                    self.skin_search_query.insert(byte, c);
+                    self.skin_search_cursor += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn skin_search_byte_index(&self, char_idx: usize) -> usize {
+        self.skin_search_query
+            .char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.skin_search_query.len())
     }
 
     fn on_skin_import_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
@@ -2196,5 +2335,112 @@ pub(crate) mod tests {
         // ^ mirrors the 'e' export modal
         click(&mut app, TransportAction::Export, &tx);
         assert!(matches!(app.modal, Modal::Export));
+    }
+
+    fn museum_hit(md5: &str, name: &str) -> crate::api::MuseumHit {
+        crate::api::MuseumHit {
+            md5: md5.to_string(),
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    const MD5_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MD5_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn skin_search_mode_queries_and_installs_highlighted() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Char('s')), &tx);
+        assert!(app.skin_searching);
+        for ch in "base".chars() {
+            app.on_key(key(KeyCode::Char(ch)), &tx);
+        }
+        assert_eq!(app.skin_search_query, "base");
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::MuseumSearch(q)) if q == "base"));
+
+        // results arrive: cursor resets to the first row
+        app.apply_skin_search(
+            "base".to_string(),
+            vec![museum_hit(MD5_A, "Alpha"), museum_hit(MD5_B, "Beta")],
+        );
+        assert_eq!(app.skin_search_results.len(), 2);
+        assert_eq!(app.skin_searched_query, "base");
+        assert!(matches!(app.modal, Modal::Skins { idx: 0, .. }));
+
+        // Down moves through results; Enter installs the highlighted one
+        app.on_key(key(KeyCode::Down), &tx);
+        assert!(matches!(app.modal, Modal::Skins { idx: 1, .. }));
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!app.skin_searching);
+        assert!(matches!(rx.try_recv(), Ok(Command::MuseumInstall(md5)) if md5 == MD5_B));
+    }
+
+    #[test]
+    fn skin_search_edited_query_re_searches_and_esc_exits() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Char('s')), &tx);
+        for ch in "base".chars() {
+            app.on_key(key(KeyCode::Char(ch)), &tx);
+        }
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::MuseumSearch(q)) if q == "base"));
+        app.apply_skin_search("base".to_string(), vec![museum_hit(MD5_A, "Alpha")]);
+        // edited query → Enter searches again instead of installing
+        app.on_key(key(KeyCode::Char('!')), &tx);
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::MuseumSearch(q)) if q == "base!"));
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+        // Esc leaves search mode but keeps the list modal open
+        app.on_key(key(KeyCode::Esc), &tx);
+        assert!(!app.skin_searching);
+        assert!(app.skin_search_query.is_empty());
+        assert!(app.skin_search_results.is_empty());
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+    }
+
+    #[test]
+    fn skin_search_empty_query_toasts_and_stays() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.on_key(key(KeyCode::Char('s')), &tx);
+        app.on_key(key(KeyCode::Enter), &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(app.skin_searching);
+        assert!(app.toasts.iter().any(|t| t.msg.contains("empty")));
+    }
+
+    #[test]
+    fn skin_search_stale_results_are_dropped() {
+        let mut app = test_app();
+        // search mode never opened → the late response must not pop the modal
+        app.apply_skin_search("base".to_string(), vec![museum_hit(MD5_A, "Alpha")]);
+        assert!(app.skin_search_results.is_empty());
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn skin_search_result_click_installs() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.modal = Modal::Skins { idx: 0, scroll: 0 };
+        app.skin_searching = true;
+        app.skin_search_query = "base".to_string();
+        app.skin_searched_query = "base".to_string();
+        app.skin_search_results =
+            vec![museum_hit(MD5_A, "Alpha"), museum_hit(MD5_B, "Beta")];
+        render_for_test(&mut app);
+        let (x, y) = region_center(&app, ClickTarget::ModalSkinSearchRow(1));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), x, y), &tx);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!app.skin_searching);
+        assert!(matches!(rx.try_recv(), Ok(Command::MuseumInstall(md5)) if md5 == MD5_B));
     }
 }

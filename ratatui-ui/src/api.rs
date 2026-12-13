@@ -5,6 +5,21 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// Percent-encode a query string for the museum endpoint (space → `+`).
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct Status {
@@ -142,6 +157,17 @@ pub struct SkinEntry {
     pub palette: SkinPaletteSpec,
     pub vis: VisSpec,
     pub warnings: Vec<String>,
+}
+
+/// One museum search result (daemon-sanitized: no raw URLs, NSFW filtered).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct MuseumHit {
+    pub md5: String,
+    pub name: String,
+    pub average_color: Option<String>,
+    pub screenshot_url: Option<String>,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -299,6 +325,29 @@ impl Api {
     #[allow(dead_code)] // wired into the Skins modal import flow
     pub fn import_skin(&self, path: &str) -> Result<SkinEntry, String> {
         let value = self.post_value("/skins/import", &json!({"path": path}))?;
+        Self::parse(value, "skin")
+    }
+
+    /// Search the Webamp Skin Museum; NSFW filtering happens daemon-side.
+    pub fn museum_search(&self, query: &str, limit: u16) -> Result<Vec<MuseumHit>, String> {
+        let value = self.get_value(&format!(
+            "/skins/museum?q={}&limit={limit}",
+            encode_query(query)
+        ))?;
+        Self::check_ok(&value)?;
+        let items: Vec<MuseumHit> = serde_json::from_value(
+            value
+                .get("items")
+                .cloned()
+                .ok_or_else(|| "response is missing `items`".to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(items)
+    }
+
+    /// Download, verify, and cache a museum skin; the daemon selects it at once.
+    pub fn museum_install(&self, md5: &str) -> Result<SkinEntry, String> {
+        let value = self.post_value("/skins/install", &json!({"md5": md5, "select": true}))?;
         Self::parse(value, "skin")
     }
 
@@ -490,5 +539,34 @@ mod tests {
         assert_eq!(entry.palette.accent, "");
         assert!(entry.vis.spectrum.is_empty());
         assert!(entry.warnings.is_empty());
+    }
+
+    #[test]
+    fn museum_hit_deserializes_sanitized_payload() {
+        let hit: MuseumHit = serde_json::from_str(
+            r##"{"md5":"a1","name":"Alpha","average_color":"#ff0000",
+                "screenshot_url":"https://r2.webampskins.org/s/a.png","installed":true}"##,
+        )
+        .unwrap();
+        assert_eq!(hit.md5, "a1");
+        assert_eq!(hit.name, "Alpha");
+        assert_eq!(hit.average_color.as_deref(), Some("#ff0000"));
+        assert!(hit.installed);
+    }
+
+    #[test]
+    fn museum_hit_tolerates_missing_fields() {
+        let hit: MuseumHit = serde_json::from_str(r#"{"md5":"a1"}"#).unwrap();
+        assert_eq!(hit.name, "");
+        assert_eq!(hit.average_color, None);
+        assert!(!hit.installed);
+    }
+
+    #[test]
+    fn museum_query_string_is_percent_encoded() {
+        assert_eq!(encode_query("base"), "base");
+        assert_eq!(encode_query("lofi beat"), "lofi+beat");
+        assert_eq!(encode_query("a&b=c"), "a%26b%3Dc");
+        assert_eq!(encode_query("ü"), "%C3%BC");
     }
 }

@@ -1190,11 +1190,15 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Skins { idx, scroll } => {
             let lines = skin_lines(app, idx);
             let visible = window(&lines, scroll, area.height as usize);
-            (
-                "skins".to_string(),
-                visible,
-                "↑/↓ browse · enter applies · i imports a .wsz path · esc closes".to_string(),
-            )
+            let hint = if app.skin_searching {
+                "↑/↓ browse · enter installs · esc back to skins".to_string()
+            } else if app.skin_importing {
+                "enter imports the .wsz · esc cancels".to_string()
+            } else {
+                "↑/↓ browse · enter applies · s searches the museum · i imports · esc closes"
+                    .to_string()
+            };
+            ("skins".to_string(), visible, hint)
         }
         Modal::None => return,
     };
@@ -1261,7 +1265,24 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
         Modal::Skins { scroll, .. } => {
-            if !app.skin_importing {
+            if app.skin_searching {
+                let visible_count = app
+                    .skin_search_results
+                    .len()
+                    .min(body_height.saturating_sub(2));
+                for row in 0..visible_count {
+                    push_hit(
+                        &mut app.hit_map,
+                        Rect {
+                            x: inner.x,
+                            y: inner.y + 1 + row as u16,
+                            width: inner.width,
+                            height: 1,
+                        },
+                        ClickTarget::ModalSkinSearchRow(scroll + row),
+                    );
+                }
+            } else if !app.skin_importing {
                 let visible_count = app.skins.len().min(body_height);
                 for row in 0..visible_count {
                     push_hit(
@@ -1471,6 +1492,54 @@ fn skin_lines(app: &App, idx: usize) -> Vec<Line<'static>> {
                 Style::new().fg(palette.desc),
             )),
         ];
+    }
+    if app.skin_searching {
+        let mut header = vec![Span::styled("> ", Style::new().fg(palette.accent))];
+        header.extend(input_spans(&app.skin_search_query, app.skin_search_cursor, palette));
+        let mut lines = vec![Line::from(header)];
+        if app.skin_search_results.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if app.skin_searched_query.is_empty() {
+                    "type a skin name, then enter — searches the Webamp museum"
+                } else {
+                    "no museum results for that query"
+                },
+                Style::new().fg(palette.desc),
+            )));
+            return lines;
+        }
+        for (row, hit) in app.skin_search_results.iter().enumerate() {
+            let selected = row == idx;
+            let swatch = hit
+                .average_color
+                .as_deref()
+                .map(crate::theme::parse_color)
+                .unwrap_or(palette.label);
+            let mut spans = vec![
+                Span::styled(
+                    if selected { "❯ " } else { "  " },
+                    Style::new().fg(palette.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("█ ", Style::new().fg(swatch)),
+                Span::styled(
+                    hit.name.clone(),
+                    if selected {
+                        Style::new().fg(palette.value).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(palette.value)
+                    },
+                ),
+            ];
+            if hit.installed {
+                spans.push(Span::styled(" ✓installed", Style::new().fg(palette.ok)));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(Span::styled(
+            "enter installs the highlighted skin",
+            Style::new().fg(palette.desc),
+        )));
+        return lines;
     }
     if app.skins.is_empty() {
         return vec![Line::from(Span::styled(
@@ -1773,6 +1842,58 @@ mod tests {
         let joined = lines.iter().map(line_text).collect::<String>();
         assert!(joined.contains("/tmp/x.wsz"));
         assert!(joined.contains("> "));
+    }
+
+    #[test]
+    fn skin_lines_search_mode_shows_query_results_and_hint() {
+        let mut app = crate::app::tests::test_app();
+        app.skin_searching = true;
+        app.skin_search_query = "base".to_string();
+        app.skin_search_cursor = 4;
+        app.skin_search_results = vec![
+            crate::api::MuseumHit {
+                md5: "a".repeat(32),
+                name: "Alpha".to_string(),
+                average_color: Some("#ff0000".to_string()),
+                ..Default::default()
+            },
+            crate::api::MuseumHit {
+                md5: "b".repeat(32),
+                name: "Beta".to_string(),
+                installed: true,
+                ..Default::default()
+            },
+        ];
+        let lines = skin_lines(&app, 1);
+        // query line + two results + install hint
+        assert_eq!(lines.len(), 4);
+        let first = line_text(&lines[0]);
+        assert!(first.contains("> "));
+        assert!(first.contains("base"));
+        assert!(!line_text(&lines[1]).contains('❯'));
+        assert!(line_text(&lines[1]).contains("Alpha"));
+        let second = line_text(&lines[2]);
+        assert!(second.contains('❯'));
+        assert!(second.contains("Beta"));
+        assert!(second.contains("installed"));
+        assert!(line_text(&lines[3]).contains("enter"));
+    }
+
+    #[test]
+    fn skin_lines_search_mode_empty_states() {
+        let mut app = crate::app::tests::test_app();
+        app.skin_searching = true;
+        let lines = skin_lines(&app, 0);
+        let joined = lines.iter().map(line_text).collect::<String>();
+        assert!(joined.contains("museum"));
+        assert!(!joined.contains("no museum results"));
+
+        let mut searched = crate::app::tests::test_app();
+        searched.skin_searching = true;
+        searched.skin_searched_query = "zzz".to_string();
+        let lines = skin_lines(&searched, 0);
+        let joined = lines.iter().map(line_text).collect::<String>();
+        assert!(joined.contains("no museum results"));
     }
 
     fn render_app(app: &mut App) {
