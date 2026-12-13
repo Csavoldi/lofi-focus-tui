@@ -355,27 +355,47 @@ def _true_peak_polyphase_kernels(
     return tuple(kernels)
 
 
+_BLOCK_FRAMES = 262_144
+
+
 def _true_peak_envelope(samples_2d: np.ndarray) -> np.ndarray:
     """Stereo-linked 4x oversampled per-sample true-peak envelope."""
     n = len(samples_2d)
     if n == 0:
         return np.array([], dtype=np.float32)
     x = np.asarray(samples_2d, dtype=np.float32)
-    env = np.max(np.abs(x), axis=1).astype(np.float32, copy=True)
     if n < 4:
-        return env
+        return np.max(np.abs(x), axis=1).astype(np.float32, copy=True)
 
     kernels = _true_peak_polyphase_kernels(4, 12)
     taps = len(kernels[0])
     pad_left = taps // 2 - 1
     pad_right = taps - 1 - pad_left
-    padded = np.pad(x, ((pad_left, pad_right), (0, 0)), mode="constant")
-    acc = np.empty_like(x)
-    for kernel in kernels:
-        acc.fill(0.0)
-        for idx, coeff in enumerate(kernel):
-            acc += coeff * padded[idx : idx + n]
-        np.maximum(env, np.max(np.abs(acc), axis=1), out=env)
+    channels = x.shape[1]
+    block_frames = max(1, int(_BLOCK_FRAMES))
+    env = np.empty(n, dtype=np.float32)
+
+    for start in range(0, n, block_frames):
+        end = min(start + block_frames, n)
+        blk_len = end - start
+        src_start = max(0, start - pad_left)
+        src_end = min(n, end + pad_right)
+        left_zero = src_start - (start - pad_left)
+        right_zero = (end + pad_right) - src_end
+        if left_zero == 0 and right_zero == 0:
+            padded = x[src_start:src_end]
+        else:
+            padded = np.zeros((blk_len + pad_left + pad_right, channels), dtype=np.float32)
+            padded[left_zero : left_zero + (src_end - src_start)] = x[src_start:src_end]
+
+        blk_env = np.max(np.abs(x[start:end]), axis=1).astype(np.float32, copy=True)
+        acc = np.empty((blk_len, channels), dtype=np.float32)
+        for kernel in kernels:
+            acc.fill(0.0)
+            for idx, coeff in enumerate(kernel):
+                acc += coeff * padded[idx : idx + blk_len]
+            np.maximum(blk_env, np.max(np.abs(acc), axis=1), out=blk_env)
+        env[start:end] = blk_env
     return env
 
 
@@ -512,10 +532,17 @@ def apply_tpdf_dither(
 
     lsb = 1.0 / float(1 << (bit_depth - 1))
     rng = np.random.default_rng(seed)
-    u1 = rng.uniform(-0.5, 0.5, size=samples.shape)
-    u2 = rng.uniform(-0.5, 0.5, size=samples.shape)
-    dithered = samples.astype(np.float64) + (u1 + u2) * lsb
-    return np.clip(dithered, -1.0, 1.0 - lsb).astype(np.float32)
+    out = np.empty(samples.shape, dtype=np.float32)
+    block_frames = max(1, int(_BLOCK_FRAMES))
+    n = samples.shape[0]
+    for start in range(0, n, block_frames):
+        end = min(start + block_frames, n)
+        blk = samples[start:end]
+        u1 = rng.uniform(-0.5, 0.5, size=blk.shape)
+        u2 = rng.uniform(-0.5, 0.5, size=blk.shape)
+        dithered = blk.astype(np.float64) + (u1 + u2) * lsb
+        out[start:end] = np.clip(dithered, -1.0, 1.0 - lsb).astype(np.float32)
+    return out
 
 
 def apply_master(

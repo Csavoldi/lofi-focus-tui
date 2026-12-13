@@ -274,3 +274,37 @@ def test_apply_tpdf_dither_is_bounded_zero_mean_and_deterministic():
     assert float(np.max(np.abs(d1))) <= lsb + 1e-9
     assert abs(float(np.mean(d1))) < lsb * 0.05
     assert is_silent(d1) is True
+
+
+def test_true_peak_envelope_block_processing_matches_full_array(monkeypatch):
+    import lofi_focus_tui.audio.normalization as norm_mod
+
+    rng = np.random.default_rng(123)
+    t = np.arange(5000, dtype=np.float64) / 48000.0
+    sine = np.sin(2.0 * math.pi * 12000.0 * t).astype(np.float32)[:, None]
+    samples = np.concatenate([sine * 0.7, -sine * 0.5], axis=1) + (
+        0.15 * rng.standard_normal((5000, 2)).astype(np.float32)
+    )
+
+    ref = norm_mod._true_peak_envelope(samples)
+    monkeypatch.setattr(norm_mod, "_BLOCK_FRAMES", 1024)
+    blocked = norm_mod._true_peak_envelope(samples)
+
+    assert blocked.shape == ref.shape
+    assert np.allclose(blocked, ref, atol=1e-6)
+
+
+def test_apply_tpdf_dither_across_blocks_is_deterministic_and_bounded(monkeypatch):
+    import lofi_focus_tui.audio.normalization as norm_mod
+
+    monkeypatch.setattr(norm_mod, "_BLOCK_FRAMES", 1024)
+    audio = np.linspace(-1.0, 1.0, 5000 * 2, dtype=np.float32).reshape(5000, 2)
+
+    d1 = apply_tpdf_dither(audio, bit_depth=24, seed=42)
+    d2 = apply_tpdf_dither(audio, bit_depth=24, seed=42)
+
+    np.testing.assert_array_equal(d1, d2)
+    lsb = 1.0 / float(1 << 23)
+    assert d1.dtype == np.float32
+    assert float(np.min(d1)) >= -1.0
+    assert float(np.max(d1)) <= 1.0 - lsb + 1e-9

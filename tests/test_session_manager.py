@@ -1947,3 +1947,52 @@ def test_quality_report_preserves_paused_state(tmp_path):
         assert "paused · quality PQ 8.4" == after.message
     finally:
         manager.shutdown()
+
+
+def test_live_generation_fields_clamps_finalizing_and_preserves_stage(monkeypatch):
+    import lofi_focus_tui.backend.session_manager as sm_mod
+    from lofi_focus_tui.domain import BackendStatus
+
+    now_value = 1483.0
+    monkeypatch.setattr(sm_mod, "monotonic", lambda: now_value)
+
+    manager = SessionManager(model=MockModelAdapter())
+    try:
+        manager._generation_started = 1000.0
+        manager._chunk_started = 1450.0
+        manager._chunk_seconds = 600.0
+        manager._status_message_at = 1470.0  # >4s old so live message refreshes
+
+        done_chunk_status = BackendStatus(
+            state=BackendState.GENERATING,
+            message="generated chunk 3/3",
+            progress=0.95,
+            chunk_index=3,
+            chunk_count=3,
+        )
+        fields = manager._live_generation_fields_locked(done_chunk_status)
+        assert fields["progress"] == 0.95
+        assert fields["message"] == "finalizing audio, 483s elapsed"
+        assert "4/3" not in fields["message"]
+
+        scoring_status = done_chunk_status.model_copy(
+            update={"message": "scoring audio quality", "progress": 0.96}
+        )
+        scoring_fields = manager._live_generation_fields_locked(scoring_status)
+        assert scoring_fields["progress"] == 0.96
+        assert scoring_fields["message"] == "scoring audio quality, 483s elapsed"
+
+        mastering_status = done_chunk_status.model_copy(
+            update={"message": "mastering & saving audio", "progress": 0.97}
+        )
+        mastering_fields = manager._live_generation_fields_locked(mastering_status)
+        assert mastering_fields["progress"] == 0.97
+        assert mastering_fields["message"] == "mastering & saving audio, 483s elapsed"
+
+        active_chunk_status = done_chunk_status.model_copy(
+            update={"message": "generating", "chunk_index": 2, "chunk_count": 3}
+        )
+        active_fields = manager._live_generation_fields_locked(active_chunk_status)
+        assert active_fields["message"] == "generating chunk 3/3, 483s elapsed"
+    finally:
+        manager.shutdown()

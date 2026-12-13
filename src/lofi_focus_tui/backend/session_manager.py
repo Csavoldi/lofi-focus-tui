@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -125,6 +126,14 @@ class SessionManager:
             return {}
         now = monotonic()
         elapsed = now - self._generation_started
+        if status.chunk_index >= status.chunk_count:
+            progress = min(0.99, max(0.95, status.progress))
+            if now - self._status_message_at < 4.0:
+                return {"progress": progress}
+            stage = re.sub(r",\s*\d+s elapsed$", "", status.message).strip()
+            if not stage or stage.startswith(("generated chunk", "generating")):
+                stage = "finalizing audio"
+            return {"progress": progress, "message": f"{stage}, {int(elapsed)}s elapsed"}
         chunk_elapsed = now - self._chunk_started if self._chunk_started is not None else elapsed
         expected = 15.0
         if self._chunk_seconds:
@@ -521,6 +530,15 @@ class SessionManager:
             return result, None, log
 
         def score(candidate: GenerationResult) -> QualityReport:
+            self._update_task_status(
+                task,
+                state=BackendState.GENERATING,
+                message="scoring audio quality",
+                progress=0.96,
+                device_backend=device_backend,
+                chunk_index=len(chunk_durations),
+                chunk_count=len(chunk_durations),
+            )
             scores = self.quality_analyzer.scores_for(
                 candidate.audio, candidate.sample_rate
             )
@@ -1156,6 +1174,17 @@ class SessionManager:
             self._cleanup_output_artifacts(audio_path, metadata_path)
             return None
         try:
+            with self._lock:
+                chunk_count = max(1, self._status.chunk_count)
+            self._update_task_status(
+                task,
+                state=BackendState.GENERATING,
+                message="mastering & saving audio",
+                progress=0.97,
+                device_backend=device_backend,
+                chunk_index=chunk_count,
+                chunk_count=chunk_count,
+            )
             audio_path = Path(output_manager.save_wav(result, directory))
         except Exception:
             self._cleanup_output_artifacts(audio_path, metadata_path)

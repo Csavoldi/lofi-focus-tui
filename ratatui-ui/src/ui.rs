@@ -319,8 +319,8 @@ fn info_line(app: &App) -> Line<'static> {
     if app.status.chunk_count > 1 {
         spans.push(Span::styled(
             format!(
-                "    chunk {}/{})",
-                app.status.chunk_index.max(1),
+                "    chunk {}/{}",
+                app.status.chunk_index.clamp(1, app.status.chunk_count),
                 app.status.chunk_count
             ),
             Style::new().fg(palette.desc),
