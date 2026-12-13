@@ -176,6 +176,37 @@ def test_skins_import_then_select_over_http(skins_daemon, tmp_path):
     assert get(base, "/skins")["active_skin_id"] == skin_id
 
 
+def test_skins_import_select_activates_in_one_call(skins_daemon, tmp_path):
+    """The TUI import flow applies what it imports (Task 6b UX ruling):
+    ``select: true`` must activate the entry in the same call, mirroring
+    the /skins/install contract."""
+    base, skins = skins_daemon
+    blob = skin_blob()
+    source = tmp_path / "downloaded.wsz"
+    source.write_bytes(blob)
+    body = post(base, "/skins/import", {"path": str(source), "select": True})
+    assert body["ok"] is True
+    skin_id = f"wsz:{md5_of(blob)}"
+    assert body["skin"]["id"] == skin_id
+    assert body["active_skin_id"] == skin_id
+    assert get(base, "/skins")["active_skin_id"] == skin_id
+    # the choice persisted
+    assert skins._state.load().skin == skin_id
+
+
+def test_skins_import_without_select_keeps_active(skins_daemon, tmp_path):
+    """Default (no ``select``) stays import-only: active skin unchanged,
+    but the response still reports which skin is active."""
+    base, skins = skins_daemon
+    source = tmp_path / "downloaded.wsz"
+    source.write_bytes(skin_blob())
+    before = get(base, "/skins")["active_skin_id"]
+    body = post(base, "/skins/import", {"path": str(source)})
+    assert body["ok"] is True
+    assert body["active_skin_id"] == before
+    assert get(base, "/skins")["active_skin_id"] == before
+
+
 def test_skins_import_rejects_bad_paths(skins_daemon, tmp_path):
     base, _ = skins_daemon
     status, body = post_error(base, "/skins/import", {"path": str(tmp_path / "missing.wsz")})

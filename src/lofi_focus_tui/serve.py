@@ -383,14 +383,21 @@ class ServeHandler(BaseHTTPRequestHandler):
 
     def _skins_import(self) -> None:
         skins = self._require_skins()
-        path = str(self._body().get("path", "")).strip()
+        body = self._body()
+        path = str(body.get("path", "")).strip()
         if not path:
             raise ServeError("path is required")
+        select = bool(body.get("select", False))
         try:
             entry = skins.import_wsz(path)
+            if select:
+                entry = skins.select(entry.id)
         except SkinError as exc:
             raise ServeError(str(exc))
-        self._send_json({"ok": True, "skin": entry.to_json()})
+        active = entry.id if select else skins.active_skin_id
+        self._send_json(
+            {"ok": True, "skin": entry.to_json(), "active_skin_id": active}
+        )
 
     def _skins_museum(self, query: dict[str, list[str]]) -> None:
         museum = self._require_museum()

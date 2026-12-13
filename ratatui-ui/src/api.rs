@@ -322,9 +322,11 @@ impl Api {
     }
 
     /// Archive a user-supplied .wsz file; returns the new entry.
+    /// ``select: true`` activates it in the same call — the TUI import
+    /// flow applies what it imports (mirrors museum_install).
     #[allow(dead_code)] // wired into the Skins modal import flow
     pub fn import_skin(&self, path: &str) -> Result<SkinEntry, String> {
-        let value = self.post_value("/skins/import", &json!({"path": path}))?;
+        let value = self.post_value("/skins/import", &json!({"path": path, "select": true}))?;
         Self::parse(value, "skin")
     }
 
