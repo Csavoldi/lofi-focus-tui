@@ -28,6 +28,7 @@ def test_default_state_matches_app_init_defaults() -> None:
     assert state.drums_choice is None
     assert state.bass_choice is None
     assert state.vocal_mode == "instrumental"
+    assert state.skin is None
 
 
 def test_round_trip_preserves_every_field(tmp_path: Path) -> None:

@@ -50,6 +50,8 @@ class UiState(BaseModel):
     drums_choice: str | None = None
     bass_choice: str | None = None
     vocal_mode: Literal["instrumental", "vocals"] = "instrumental"
+    # Active skin id (e.g. "builtin:city_pop" or "wsz:<md5>"); None = built-in.
+    skin: str | None = None
 
 
 class UiStateStore:
