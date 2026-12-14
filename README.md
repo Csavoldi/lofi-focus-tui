@@ -2,7 +2,7 @@
 
 Session-first terminal UI for AI-generated focus and electronic music.
 
-![TUI playing a generated focus session](docs/lofi-ui-preview.png)
+![TUI playing a generated focus session](docs/lofi-ui-live.png)
 
 Lofi Focus TUI plans instrumental prompts, talks to ACE-Step over HTTP (with mock and embedded Python backends also available), manages seamless long-session chunking, runs studio mastering and audio quality checks, and plays audio with real-time visualization. You can run either the Rust Ratatui interface (`lofi-ui` over `lofi-serve`, which adds the 5-mode visualizer, Winamp `.wsz` skins, mouse navigation, background queuing, and clip extension) or the single-process Python Textual TUI (`lofi`).
 
