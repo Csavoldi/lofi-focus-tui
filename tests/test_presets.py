@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from lofi_focus_tui.domain import EnergyLevel, SessionRequest
-from lofi_focus_tui.options import FOCUS_OPTIONS, PRESET_OPTIONS, FocusValue
+from lofi_focus_tui.options import FOCUS_OPTIONS, LEGACY_FOCUS_VALUES, PRESET_OPTIONS
 from lofi_focus_tui.presets import expand_preset
 
 
@@ -64,7 +64,7 @@ def test_omitted_or_null_focus_defaults_for_music_presets(music_preset, focus_is
     assert request.preset == music_preset
 
 
-@pytest.mark.parametrize("legacy_focus", [value.value for value in FocusValue])
+@pytest.mark.parametrize("legacy_focus", sorted(LEGACY_FOCUS_VALUES))
 @pytest.mark.parametrize("focus_is_null", [False, True])
 def test_omitted_or_null_focus_migrates_legacy_presets(legacy_focus, focus_is_null):
     data = {"preset": legacy_focus, "duration_minutes": 30, "energy": "steady"}
@@ -202,8 +202,8 @@ def test_expand_preset_uses_music_preset_tempo_range(preset, expected):
 @pytest.mark.parametrize(
     "preset, expected",
     [
-        ("classic_lofi", {(70, 80), (70, 90), (80, 90)}),
-        ("lofi_house", {(110, 117), (110, 125), (117, 125)}),
+        ("classic_lofi", {(62, 75), (70, 80), (74, 82), (70, 90), (80, 90), (85, 96)}),
+        ("lofi_house", {(102, 113), (110, 117), (113, 119), (110, 125), (117, 125), (121, 131)}),
     ],
 )
 def test_expand_preset_energy_shifts_tempo_within_preset_range(preset, expected):

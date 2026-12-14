@@ -303,3 +303,18 @@ def test_session_manager_master_profile_off_keeps_raw_audio(tmp_path):
         assert np.array_equal(playback.loaded.audio, model.audio)
     finally:
         manager.shutdown()
+
+
+def test_resolve_mastering_profile_covers_expanded_presets():
+    from lofi_focus_tui.audio.mastering import resolve_mastering_profile
+
+    assert resolve_mastering_profile("auto", preset="chillhop") == "lofi_vinyl"
+    assert resolve_mastering_profile("auto", preset="trip_hop") == "lofi_vinyl"
+    assert resolve_mastering_profile("auto", preset="vaporwave") == "warm_tape"
+    assert resolve_mastering_profile("auto", preset="downtempo") == "warm_tape"
+    assert resolve_mastering_profile("auto", preset="dark_ambient") == "warm_tape"
+    assert resolve_mastering_profile("auto", preset="liquid_dnb") == "punchy"
+    assert resolve_mastering_profile("auto", preset="neurofunk") == "punchy"
+    assert resolve_mastering_profile("auto", preset="psytrance") == "punchy"
+    assert resolve_mastering_profile("auto", preset="bossa_nova") == "clean"
+    assert resolve_mastering_profile("auto", preset="acoustic_folk") == "clean"

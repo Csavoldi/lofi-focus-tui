@@ -38,15 +38,21 @@ _PATINA_OVERLAP_TERMS = ("vinyl", "tape", "dusty", "crackle")
 _SPACE_OVERLAP_TERMS = ("reverb", "close-mic", "close mic", "intimate")
 
 _ENERGY_CAPTION_WORDS = {
+    EnergyLevel.AMBIENT: "ambient",
     EnergyLevel.LOW: "mellow",
+    EnergyLevel.CHILL: "gentle",
     EnergyLevel.STEADY: "relaxed",
     EnergyLevel.HIGH: "lively",
+    EnergyLevel.PEAK: "energetic",
 }
 
 _ENERGY_LYRICS_MODIFIERS = {
+    EnergyLevel.AMBIENT: "still",
     EnergyLevel.LOW: "mellow",
+    EnergyLevel.CHILL: "gentle",
     EnergyLevel.STEADY: "steady",
     EnergyLevel.HIGH: "driving",
+    EnergyLevel.PEAK: "soaring",
 }
 
 _FOCUS_CAPTION_PHRASES = {
@@ -54,6 +60,12 @@ _FOCUS_CAPTION_PHRASES = {
     "reading": "spacious and calm with a gentle pulse",
     "coding": "steady forward momentum with a consistent groove",
     "wind_down": "soft and soothing for winding down",
+    "creative_flow": "expansive and evocative for creative exploration",
+    "study": "clear and structured with steady melodic flow",
+    "sprint": "brisk and locked-in for focused momentum",
+    "late_night": "nocturnal and velvety with muted upper frequencies",
+    "meditation": "still, breath-paced, and near-beatless for quiet presence",
+    "workout": "punchy, driving groove with sustained physical energy",
 }
 
 _SECTION_CAPTION_PHRASES = {
@@ -61,6 +73,11 @@ _SECTION_CAPTION_PHRASES = {
     "settle": "soft opening section",
     "steady_work": "steady main section",
     "reading": "calm main section",
+    "creative": "evolving expressive main section",
+    "nocturnal": "warm late-night main section",
+    "stillness": "spacious breathing main section",
+    "drive": "propulsive driving section",
+    "peak": "high-energy peak climax section",
     "unwind": "gently unwinding main section",
     "momentum": "forward-driving section",
     "cooldown": "closing section that settles down",
@@ -71,6 +88,11 @@ _SECTION_LYRICS_TAGS = {
     "settle": "Intro",
     "steady_work": "Main Theme",
     "reading": "Main Theme",
+    "creative": "Main Theme",
+    "nocturnal": "Main Theme",
+    "stillness": "Ambient Drift",
+    "drive": "Drop",
+    "peak": "Peak",
     "unwind": "Main Theme",
     "momentum": "Build",
     "cooldown": "Outro",
@@ -124,13 +146,22 @@ _TEMPO_PHRASE_MAX = "driving up-tempo momentum"
 # hiccups (measured 2026-10-15, scripts/listen.py). Worded positively —
 # ACE-Step captions describe what the music does, never what it avoids.
 _SMOOTHNESS_PHRASES = {
+    EnergyLevel.AMBIENT: (
+        "weightless suspended flow, long held ambient harmonic swells"
+    ),
     EnergyLevel.LOW: (
         "unbroken low-level flow, smoothly connected phrases over a held pad bed"
+    ),
+    EnergyLevel.CHILL: (
+        "soft cushioned groove, smoothly connected phrases over warm pads"
     ),
     EnergyLevel.STEADY: (
         "continuous pad bed under the beat, smoothly connected phrases, steady relaxed pulse"
     ),
     EnergyLevel.HIGH: "continuous pad bed under the beat with connected phrases",
+    EnergyLevel.PEAK: (
+        "full dense harmonic layer driving forward with continuous rhythmic energy"
+    ),
 }
 
 

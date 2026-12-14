@@ -259,12 +259,20 @@ def resolve_mastering_profile(
 
     preset_norm = (preset or "").strip().lower()
     texture_norm = (texture or "").strip().lower()
-    if texture_norm == "vinyl_crackle" or preset_norm in ("jazz_vinyl", "boom_bap"):
+    if texture_norm == "vinyl_crackle" or preset_norm in (
+        "jazz_vinyl",
+        "boom_bap",
+        "chillhop",
+        "trip_hop",
+    ):
         return "lofi_vinyl"
     if texture_norm in ("tape_saturation", "cassette", "warm_analog") or preset_norm in (
         "classic_lofi",
         "neo_soul",
         "ambient_tape",
+        "vaporwave",
+        "downtempo",
+        "dark_ambient",
     ):
         return "warm_tape"
     if preset_norm in (
@@ -275,9 +283,24 @@ def resolve_mastering_profile(
         "deep_dubstep",
         "bass_house",
         "uk_garage",
+        "liquid_dnb",
+        "melodic_techno",
+        "deep_house",
+        "afro_house",
+        "breakbeat",
+        "neurofunk",
+        "riddim",
+        "jungle",
+        "phonk",
+        "tech_house",
+        "psytrance",
     ):
         return "punchy"
-    if texture_norm == "clean" or preset_norm == "peaceful_piano":
+    if texture_norm == "clean" or preset_norm in (
+        "peaceful_piano",
+        "bossa_nova",
+        "acoustic_folk",
+    ):
         return "clean"
     return "studio"
 

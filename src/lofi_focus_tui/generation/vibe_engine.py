@@ -99,6 +99,25 @@ VIBE_PROFILES: dict[str, VibeVector] = {
     "donky": VibeVector(0.15, 0.80, 0.22, 0.32),
     "rolling": VibeVector(-0.10, 0.85, 0.20, 0.38),
     "acidic": VibeVector(-0.15, 0.82, 0.22, 0.42),
+    # Additional atmospheric / focus vibes
+    "hypnotic": VibeVector(-0.05, 0.55, 0.45, 0.72),
+    "ethereal": VibeVector(0.25, 0.18, 0.40, 0.94),
+    "euphoric": VibeVector(0.85, 0.88, 0.30, 0.65),
+    "lush": VibeVector(0.45, 0.32, 0.82, 0.75),
+    "spooky": VibeVector(-0.72, 0.42, 0.45, 0.80),
+    "dusty": VibeVector(0.20, 0.30, 0.96, 0.35),
+    "hazy": VibeVector(0.05, 0.22, 0.75, 0.85),
+    "misty": VibeVector(-0.15, 0.18, 0.55, 0.88),
+    "tranquil": VibeVector(0.50, 0.12, 0.60, 0.65),
+    # Additional club / bass / rave vibes
+    "gritty": VibeVector(-0.40, 0.78, 0.45, 0.32),
+    "crunchy": VibeVector(-0.25, 0.86, 0.25, 0.34),
+    "crispy": VibeVector(0.15, 0.80, 0.15, 0.40),
+    "tribal": VibeVector(0.05, 0.78, 0.60, 0.48),
+    "gnarly": VibeVector(-0.50, 0.92, 0.18, 0.35),
+    "filthy": VibeVector(-0.55, 0.90, 0.22, 0.34),
+    "chunky": VibeVector(0.10, 0.84, 0.32, 0.32),
+    "murky": VibeVector(-0.65, 0.52, 0.55, 0.68),
 }
 
 # Verified acoustic/synthesis descriptor expansions for colloquial club/bass terms.
@@ -169,6 +188,46 @@ CLUB_VIBE_TIMBRES: dict[str, tuple[str, ...]] = {
         "twisting high-resonance filter sweeps",
         "driving analog drum machine",
     ),
+    "gritty": (
+        "analog tape-driven overdrive bass",
+        "gritty saturated snare crunch",
+        "raw textured low-mid weight",
+    ),
+    "crunchy": (
+        "bitcrushed crispy harmonic synth bass",
+        "snappy distorted drum transients",
+        "punchy overdriven groove",
+    ),
+    "crispy": (
+        "razor-sharp crisp hi-hats and tops",
+        "tight clinical sub bassline",
+        "clean punchy transient snap",
+    ),
+    "tribal": (
+        "polyrhythmic bongos and wooden percussion",
+        "deep rolling sub groove",
+        "organic hand-drum call and response",
+    ),
+    "gnarly": (
+        "snarling metallic neuro bassline",
+        "aggressive modulating wavetable growls",
+        "heavy tearing sub-bass drops",
+    ),
+    "filthy": (
+        "nasty distorted heavy dubstep bass",
+        "menacing sub-octave growl swells",
+        "slamming half-time neck-snap drums",
+    ),
+    "chunky": (
+        "thick chunky sidechained house bass",
+        "weighty muted synth chord stabs",
+        "driving four-on-the-floor kick",
+    ),
+    "murky": (
+        "submerged underwater dub bass swells",
+        "foggy cavernous spring-reverb hits",
+        "moody dark halftime weight",
+    ),
 }
 
 SLANG_ALIASES: dict[str, str] = {
@@ -188,17 +247,13 @@ SLANG_ALIASES: dict[str, str] = {
     "yoi": "froggy",
     "stanky": "stanky",
     "stankface": "stanky",
-    "filthy": "stanky",
     "grimey": "stanky",
     "grimy": "stanky",
     "scrunchy": "scrunchy",
-    "crunchy": "scrunchy",
-    "gnarly": "scrunchy",
     "neuro": "scrunchy",
     "sludge": "sludge",
     "swampy": "sludge",
     "bouncy": "bouncy",
-    "chunky": "bouncy",
     "bubbly": "bubbly",
     "donk": "donky",
     "donky": "donky",
@@ -206,6 +261,14 @@ SLANG_ALIASES: dict[str, str] = {
     "acidic": "acidic",
     "acid": "acidic",
     "squelchy": "acidic",
+    "gritty": "gritty",
+    "crunchy": "crunchy",
+    "crispy": "crispy",
+    "tribal": "tribal",
+    "gnarly": "gnarly",
+    "filthy": "filthy",
+    "chunky": "chunky",
+    "murky": "murky",
 }
 
 
@@ -741,12 +804,15 @@ def _derive_tempo(
     tempo_low, tempo_high = tempo_range
 
     # Base tempo from energy
-    if energy == "low":
-        base_ratio = 0.3
-    elif energy == "high":
-        base_ratio = 0.7
-    else:  # steady
-        base_ratio = 0.5
+    energy_ratios = {
+        "ambient": 0.1,
+        "low": 0.3,
+        "chill": 0.4,
+        "steady": 0.5,
+        "high": 0.7,
+        "peak": 0.9,
+    }
+    base_ratio = energy_ratios.get(energy, 0.5)
 
     # Adjust for arousal
     arousal_ratio = 0.6 * arousal + 0.4 * base_ratio
@@ -780,7 +846,14 @@ def _derive_meter(
         return "4/4"
 
     # Low arousal: check if preset is in intimate/dreamy list
-    intimate_presets = {"peaceful_piano", "jazz_vinyl", "ambient_tape"}
+    intimate_presets = {
+        "peaceful_piano",
+        "jazz_vinyl",
+        "ambient_tape",
+        "acoustic_folk",
+        "bossa_nova",
+        "dark_ambient",
+    }
     if preset not in intimate_presets:
         return "4/4"
 

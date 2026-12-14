@@ -129,20 +129,43 @@ def test_options_catalog_matches_python_sources(daemon):
         "reading",
         "coding",
         "wind_down",
+        "creative_flow",
+        "study",
+        "sprint",
+        "late_night",
+        "meditation",
+        "workout",
     ]
-    assert len(options["preset"]) == 13
+    assert len(options["preset"]) == 31
     assert all(item["genre_tags"] and item["tempo_range"] for item in options["preset"])
     preset_values = {item["value"] for item in options["preset"]}
-    assert {"experimental_bass", "deep_dubstep", "bass_house", "uk_garage"} <= preset_values
-    assert [item["value"] for item in options["energy"]] == ["low", "steady", "high"]
-    assert len(options["style"]) == 8
+    assert {
+        "experimental_bass",
+        "deep_dubstep",
+        "bass_house",
+        "uk_garage",
+        "liquid_dnb",
+        "chillhop",
+        "neurofunk",
+        "psytrance",
+    } <= preset_values
+    assert [item["value"] for item in options["energy"]] == [
+        "ambient",
+        "low",
+        "chill",
+        "steady",
+        "high",
+        "peak",
+    ]
+    assert len(options["style"]) == 18
     assert options["durations"] == [5, 25, 30, 45, 60, 90]
     assert len(options["themes"]) == 10
     vibe_values = [item["value"] for item in options["vibe"]]
     assert vibe_values[0] == "auto"
-    assert len(vibe_values) == 22
+    assert len(vibe_values) == 39
     assert "rainy_melancholy" in vibe_values
     assert {"glorpy", "froggy", "donky", "bouncy"} <= set(vibe_values)
+    assert {"hypnotic", "euphoric", "gnarly", "filthy"} <= set(vibe_values)
     master_values = [item["value"] for item in options["master"]]
     assert master_values == [
         "auto",

@@ -14,9 +14,12 @@ from lofi_focus_tui.generation.settings import GenerationSettings
 
 
 class EnergyLevel(StrEnum):
+    AMBIENT = "ambient"
     LOW = "low"
+    CHILL = "chill"
     STEADY = "steady"
     HIGH = "high"
+    PEAK = "peak"
 
 
 class SessionPhase(StrEnum):

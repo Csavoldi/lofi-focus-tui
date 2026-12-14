@@ -48,7 +48,7 @@ def test_vibe_vector_frozen():
 
 
 def test_all_named_vibes_exist():
-    """Test that all 21 explicit vibe profiles are defined."""
+    """Test that all 38 explicit vibe profiles are defined."""
     expected = {
         "warm_nostalgia",
         "rainy_melancholy",
@@ -71,6 +71,23 @@ def test_all_named_vibes_exist():
         "donky",
         "rolling",
         "acidic",
+        "hypnotic",
+        "ethereal",
+        "euphoric",
+        "lush",
+        "spooky",
+        "dusty",
+        "hazy",
+        "misty",
+        "tranquil",
+        "gritty",
+        "crunchy",
+        "crispy",
+        "tribal",
+        "gnarly",
+        "filthy",
+        "chunky",
+        "murky",
     }
     assert set(VIBE_PROFILES.keys()) == expected
 
@@ -868,3 +885,20 @@ def test_club_slang_compiler_expands_strips_raw_slang_and_handles_negation():
         assert "[Build-Up" in lyrics
         assert "[Drop" in lyrics
         assert "[Second Drop" in lyrics
+
+
+def test_expanded_energy_levels_scale_tempo_monotonically_and_new_vibes_solve():
+    from lofi_focus_tui.generation.vibe_engine import _derive_tempo
+
+    tempos = [
+        _derive_tempo(energy, 0.5, (100, 140), 7)
+        for energy in ("ambient", "low", "chill", "steady", "high", "peak")
+    ]
+    assert tempos == sorted(tempos)
+    assert tempos[0] < tempos[-1]
+
+    for vibe_name in ("hypnotic", "ethereal", "euphoric", "spooky", "gritty", "gnarly"):
+        solved = solve_musical_params(
+            vibe_name, "", "melodic_techno", "peak", "sprint", 11, (122, 128)
+        )
+        assert 122 <= solved.tempo_bpm <= 128

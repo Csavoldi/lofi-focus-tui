@@ -65,14 +65,29 @@ def test_compose_local_prompt_adds_smoothness_phrase_for_every_energy(golden_blu
     golden_blueprint.section = ""
     golden_blueprint.focus = "reading"
 
+    golden_blueprint.energy = EnergyLevel.AMBIENT
+    assert "weightless suspended flow" in compose_local_prompt(golden_blueprint)
     golden_blueprint.energy = EnergyLevel.LOW
     assert "held pad bed" in compose_local_prompt(golden_blueprint)
+    golden_blueprint.energy = EnergyLevel.CHILL
+    assert "soft cushioned groove" in compose_local_prompt(golden_blueprint)
     golden_blueprint.energy = EnergyLevel.STEADY
     assert "continuous pad bed under the beat" in compose_local_prompt(golden_blueprint)
     golden_blueprint.energy = EnergyLevel.HIGH
     result = compose_local_prompt(golden_blueprint)
     assert "continuous pad bed under the beat" in result
     assert "steady relaxed pulse" not in result
+    golden_blueprint.energy = EnergyLevel.PEAK
+    assert "full dense harmonic layer" in compose_local_prompt(golden_blueprint)
+
+    for focus in ("creative_flow", "study", "sprint", "late_night", "meditation", "workout"):
+        golden_blueprint.focus = focus
+        golden_blueprint.energy = EnergyLevel.STEADY
+        assert compose_local_prompt(golden_blueprint)
+
+    for section in ("creative", "drive", "nocturnal", "stillness", "peak"):
+        golden_blueprint.section = section
+        assert compose_local_prompt(golden_blueprint)
 
 
 def test_compose_local_prompt_leads_with_preset_genre_tags():
