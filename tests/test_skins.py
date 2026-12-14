@@ -13,6 +13,7 @@ import pytest
 
 from lofi_focus_tui.skins import parser
 from lofi_focus_tui.skins.palette import (
+    VisPalette,
     build_palette,
     build_vis,
     contrast_ratio,
@@ -482,6 +483,7 @@ def test_build_vis_normalizes_hex_and_bottom_to_top_order():
     )
     vis = build_vis(colors)
     assert vis.bg == "#010203"
+    assert vis.grid == "#040506"
     assert vis.spectrum[0] == "#000000"  # bottom stop
     assert vis.spectrum[15] == "#0f0f0f"
     assert vis.scope[4] == "#cc0000"
@@ -489,6 +491,19 @@ def test_build_vis_normalizes_hex_and_bottom_to_top_order():
     payload = vis.to_json()
     assert len(payload["spectrum"]) == 16
     assert len(payload["scope"]) == 5
+    assert payload["grid"] == "#040506"
+
+
+def test_build_vis_grid_defaults_to_classic_303030():
+    # Skins without a usable viscolor.txt line 2 keep the classic Winamp
+    # grid grey; the default must survive both construction paths.
+    assert build_vis(SkinColors()).grid == "#303030"
+    assert build_vis(SkinColors()).to_json()["grid"] == "#303030"
+    palette = VisPalette(
+        bg="#000000", peak="#ffffff", spectrum=("#000000",) * 16, scope=("#00ff00",) * 5
+    )
+    assert palette.grid == "#303030"
+    assert palette.to_json()["grid"] == "#303030"
 
 
 def test_full_skin_payload_shape():
@@ -506,6 +521,8 @@ def test_full_skin_payload_shape():
     assert payload["palette"]["value"] == "#ffffff"
     assert len(payload["vis"]["spectrum"]) == 16
     assert payload["vis"]["spectrum"][0] == "#111213"  # bottom stop = file line 17
+    # viscolor.txt line 2 ("1,2,3") is the grid dots color.
+    assert payload["vis"]["grid"] == "#010203"
 
 
 # --- final-review fixes: panel/selected backgrounds and oversized imports ----

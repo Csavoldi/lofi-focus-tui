@@ -264,6 +264,9 @@ class BackendStatus(BaseModel):
     position_seconds: float = Field(default=0.0, ge=0.0)
     duration_seconds: float = Field(default=0.0, ge=0.0)
     loop: bool = False
+    # Active playback format; None when nothing is loaded (frontends show "--").
+    sample_rate: int | None = None
+    channels: int | None = None
     generating: bool = False
     generation_progress: float = Field(default=0.0, ge=0.0, le=1.0)
     generation_message: str = ""

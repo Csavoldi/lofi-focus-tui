@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from lofi_focus_tui.ui_state import UiState, UiStateStore, default_ui_state_path
+from lofi_focus_tui.ui_state import (
+    DEFAULT_VIZ_MODE,
+    VIZ_MODES,
+    UiState,
+    UiStateStore,
+    default_ui_state_path,
+)
 
 
 def test_default_ui_state_path_lives_in_cache_dir() -> None:
@@ -29,6 +35,9 @@ def test_default_state_matches_app_init_defaults() -> None:
     assert state.bass_choice is None
     assert state.vocal_mode == "instrumental"
     assert state.skin is None
+    assert state.viz_mode == "spectrum"
+    assert DEFAULT_VIZ_MODE == "spectrum"
+    assert VIZ_MODES == ("spectrum", "scope", "vu", "mirror", "off")
 
 
 def test_round_trip_preserves_every_field(tmp_path: Path) -> None:
@@ -45,6 +54,7 @@ def test_round_trip_preserves_every_field(tmp_path: Path) -> None:
         drums_choice="brushed",
         bass_choice="upright",
         vocal_mode="vocals",
+        viz_mode="mirror",
     )
 
     store.save(state)
@@ -52,6 +62,20 @@ def test_round_trip_preserves_every_field(tmp_path: Path) -> None:
 
     assert loaded == state
     assert loaded.vocal_mode == "vocals"
+    assert loaded.viz_mode == "mirror"
+
+
+@pytest.mark.parametrize("mode", VIZ_MODES)
+def test_every_viz_mode_round_trips(tmp_path: Path, mode: str) -> None:
+    store = UiStateStore(tmp_path / "ui_state.json")
+    store.save(UiState(viz_mode=mode))  # type: ignore[arg-type]
+    assert store.load().viz_mode == mode
+
+
+def test_invalid_viz_mode_degrades_to_default(tmp_path: Path) -> None:
+    path = tmp_path / "ui_state.json"
+    path.write_text(json.dumps({"viz_mode": "karaoke"}), encoding="utf-8")
+    assert UiStateStore(path).load().viz_mode == "spectrum"
 
 
 def test_state_with_optional_choices_round_trips(tmp_path: Path) -> None:

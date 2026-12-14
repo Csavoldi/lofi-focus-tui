@@ -79,10 +79,14 @@ impl Palette {
 }
 
 /// Visualizer palette from a `/skins` `vis` block: dark panel, a 16-stop
-/// bottom-to-top spectrum ramp, 5 oscilloscope colors, and the peak-hold cap.
+/// bottom-to-top spectrum ramp, 5 oscilloscope colors, the peak-hold cap,
+/// and the grid-line color.
 #[derive(Debug, Clone, Copy)]
 pub struct VisPalette {
     pub bg: Color,
+    /// Grid lines behind the visualizer; dark neutral when a skin omits one.
+    /// Plumbed end-to-end from `/skins`; the multi-row visualizer renders it.
+    pub grid: Color,
     pub spectrum: [Color; 16],
     pub scope: [Color; 5],
     pub peak: Color,
@@ -107,6 +111,7 @@ impl VisPalette {
     pub fn from_spec(spec: &VisSpec) -> Self {
         Self {
             bg: parse_color(&spec.bg),
+            grid: grid_color(&spec.grid),
             spectrum: std::array::from_fn(|index| match spec.spectrum.get(index) {
                 Some(hex) => parse_color(hex),
                 None => classic_stop(index),
@@ -126,6 +131,7 @@ impl VisPalette {
     pub fn fallback() -> Self {
         Self {
             bg: Color::Rgb(0x12, 0x12, 0x18),
+            grid: Color::Rgb(DEFAULT_GRID.0, DEFAULT_GRID.1, DEFAULT_GRID.2),
             spectrum: std::array::from_fn(classic_stop),
             scope: std::array::from_fn(|index| {
                 let (r, g, b) = CLASSIC_SCOPE[index];
@@ -147,21 +153,40 @@ fn optional_color(spec: &Option<String>) -> Option<Color> {
 
 /// Parses `#rrggbb` hex specs; falls back to terminal grays for `dim`-style names.
 pub fn parse_color(spec: &str) -> Color {
-    if let Some(hex) = spec.strip_prefix('#') {
-        if hex.len() == 6 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return Color::Rgb(r, g, b);
-            }
-        }
+    if let Some(color) = parse_hex(spec) {
+        return color;
     }
     match spec {
         "dim" => Color::DarkGray,
         _ => Color::Gray,
     }
+}
+
+/// Strict `#rrggbb` parse; `None` for anything else (no gray fallback).
+fn parse_hex(spec: &str) -> Option<Color> {
+    let hex = spec.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let (Ok(r), Ok(g), Ok(b)) = (
+        u8::from_str_radix(&hex[0..2], 16),
+        u8::from_str_radix(&hex[2..4], 16),
+        u8::from_str_radix(&hex[4..6], 16),
+    ) else {
+        return None;
+    };
+    Some(Color::Rgb(r, g, b))
+}
+
+/// Dark-neutral grid fallback, mirroring the Python parser's `DEFAULT_GRID`.
+const DEFAULT_GRID: (u8, u8, u8) = (0x30, 0x30, 0x30);
+
+/// Grid lines need *some* color even when a skin omits `vis.grid`: absent,
+/// empty, or invalid values fall back to the dark neutral instead of the
+/// bright gray `parse_color` would pick for arbitrary text.
+fn grid_color(spec: &str) -> Color {
+    parse_hex(spec.trim())
+        .unwrap_or(Color::Rgb(DEFAULT_GRID.0, DEFAULT_GRID.1, DEFAULT_GRID.2))
 }
 
 #[cfg(test)]
@@ -228,6 +253,7 @@ mod tests {
         let spec: VisSpec = serde_json::from_value(serde_json::json!({
             "bg": "#121218",
             "peak": "#e8e2d2",
+            "grid": "#3a3f4b",
             "spectrum": ["#0a141e", "#1e2832"],
             "scope": ["#112233"],
         }))
@@ -235,6 +261,7 @@ mod tests {
         let vis = VisPalette::from_spec(&spec);
         assert_eq!(vis.bg, Color::Rgb(0x12, 0x12, 0x18));
         assert_eq!(vis.peak, Color::Rgb(0xe8, 0xe2, 0xd2));
+        assert_eq!(vis.grid, Color::Rgb(0x3a, 0x3f, 0x4b));
         // Stops present in the payload win over the classic ramps.
         assert_eq!(vis.spectrum[0], Color::Rgb(10, 20, 30));
         assert_eq!(vis.spectrum[1], Color::Rgb(30, 40, 50));
@@ -247,9 +274,29 @@ mod tests {
     }
 
     #[test]
+    fn vis_palette_grid_falls_back_to_dark_neutral() {
+        // Absent, empty, and invalid grid values all land on #303030 — the
+        // Python parser's DEFAULT_GRID — never on the bright parse_color gray.
+        for grid in [None, Some(""), Some("nonsense"), Some("#3a3f4"), Some("dim")] {
+            let mut payload = serde_json::json!({"bg": "#121218", "peak": "#ffffff"});
+            if let Some(grid) = grid {
+                payload["grid"] = serde_json::json!(grid);
+            }
+            let spec: VisSpec = serde_json::from_value(payload).unwrap();
+            let vis = VisPalette::from_spec(&spec);
+            assert_eq!(
+                vis.grid,
+                Color::Rgb(0x30, 0x30, 0x30),
+                "grid {grid:?} should fall back to the dark neutral"
+            );
+        }
+    }
+
+    #[test]
     fn vis_palette_fallback_mirrors_builtin_defaults() {
         let vis = VisPalette::fallback();
         assert_eq!(vis.bg, Color::Rgb(0x12, 0x12, 0x18));
+        assert_eq!(vis.grid, Color::Rgb(0x30, 0x30, 0x30));
         assert_eq!(vis.spectrum[0], Color::Rgb(0, 255, 0));
         assert_eq!(vis.spectrum[15], Color::Rgb(255, 0, 0));
         assert_eq!(

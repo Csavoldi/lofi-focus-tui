@@ -12,10 +12,11 @@ Endpoints
 ---------
 GET  /health             liveness probe
 GET  /status             current ``BackendStatus``
-GET  /options            option catalogs, durations, and themes
+GET  /options            option catalogs, durations, themes, and viz_mode
 GET  /history?limit=N    recent session records, newest first
 GET  /meter              live playback FFT spectrum & oscilloscope trace
 GET  /skins              available skins and the active skin id
+POST /ui/viz             body: ``{"viz_mode": "spectrum|scope|vu|mirror|off"}``
 POST /skins/select       body: ``{"skin_id": str}``
 POST /skins/import       body: ``{"path": str}`` — archive a user-supplied .wsz
 GET  /skins/museum       museum search: ``?q=<query>&limit=20`` (NSFW hidden by default)
@@ -78,9 +79,15 @@ from lofi_focus_tui.skins.museum import (
 )
 from lofi_focus_tui.tui.themes import DEFAULT_THEME, THEMES
 from lofi_focus_tui.tui.widgets import DURATIONS
+from lofi_focus_tui.ui_state import VIZ_MODES, UiStateStore
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8791
+
+# Serializes load-modify-save cycles on the shared UI state file: the daemon
+# is threaded, and a skin selection racing a /ui/viz write could otherwise
+# drop one of the two updates.
+_UI_STATE_LOCK = threading.Lock()
 
 
 class ServeError(Exception):
@@ -149,6 +156,7 @@ class ServeHandler(BaseHTTPRequestHandler):
     manager: Any = None  # injected by create_server
     skins: SkinManager | None = None  # injected by create_server
     museum: MuseumClient | None = None  # injected by create_server
+    ui_state: UiStateStore | None = None  # injected by create_server
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if os.environ.get("LOFI_SERVE_DEBUG"):
@@ -174,14 +182,36 @@ class ServeHandler(BaseHTTPRequestHandler):
         except ValueError:
             raise ServeError("invalid Content-Length")
         if length <= 0:
+            self._body_consumed = True
             return {}
+        raw = self.rfile.read(length)
+        self._body_consumed = True
         try:
-            parsed = json.loads(self.rfile.read(length))
+            parsed = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as exc:
             raise ServeError(f"invalid JSON body: {exc}")
         if not isinstance(parsed, dict):
             raise ServeError("JSON body must be an object")
         return parsed
+
+    def _drain_body(self) -> None:
+        """Consume any unread request body so keep-alive socket reuse stays clean."""
+        if getattr(self, "_body_consumed", False):
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if length > 1_048_576 or length < 0:
+            self.close_connection = True
+            return
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                self.close_connection = True
+        self._body_consumed = True
 
     def do_GET(self) -> None:
         try:
@@ -205,7 +235,12 @@ class ServeHandler(BaseHTTPRequestHandler):
             elif url.path == "/skins/museum":
                 self._skins_museum(parse_qs(url.query))
             elif url.path == "/options":
-                self._ok(options=options_payload())
+                self._ok(
+                    options={
+                        **options_payload(),
+                        "viz_mode": self._ui_state().load().viz_mode,
+                    }
+                )
             elif url.path == "/history":
                 query = parse_qs(url.query)
                 limit = _clamp_limit(query.get("limit", ["9"])[0])
@@ -224,6 +259,7 @@ class ServeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, 500)
 
     def do_POST(self) -> None:
+        self._body_consumed = False
         try:
             url = urlparse(self.path)
             routes = {
@@ -245,6 +281,7 @@ class ServeHandler(BaseHTTPRequestHandler):
                 "/skins/select": self._skins_select,
                 "/skins/import": self._skins_import,
                 "/skins/install": self._skins_install,
+                "/ui/viz": self._ui_viz,
                 "/shutdown": self._shutdown,
             }
             route = routes.get(url.path)
@@ -257,6 +294,8 @@ class ServeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, 400)
         except Exception as exc:  # pragma: no cover - defensive
             self._send_json({"ok": False, "error": str(exc)}, 500)
+        finally:
+            self._drain_body()
 
     def _start(self) -> None:
         request = SessionRequest.model_validate(self._body())
@@ -446,6 +485,22 @@ class ServeHandler(BaseHTTPRequestHandler):
             raise ServeError("skins are not available", 503)
         return self.skins
 
+    def _ui_state(self) -> UiStateStore:
+        return self.ui_state if self.ui_state is not None else UiStateStore()
+
+    def _ui_viz(self) -> None:
+        body = self._body()
+        raw_mode = body.get("viz_mode")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in VIZ_MODES:
+            raise ServeError(f"viz_mode must be one of: {', '.join(VIZ_MODES)}")
+        mode = raw_mode.strip().lower()
+        store = self._ui_state()
+        with _UI_STATE_LOCK:
+            # Validated against VIZ_MODES above, so it always matches the field.
+            state = store.load().model_copy(update={"viz_mode": mode})
+            store.save(state)
+        self._ok(viz_mode=mode)
+
     def _shutdown(self) -> None:
         self._ok()
         threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -468,11 +523,17 @@ def create_server(
     port: int = DEFAULT_PORT,
     skins: SkinManager | None = None,
     museum: MuseumClient | None = None,
+    ui_state: UiStateStore | None = None,
 ) -> ThreadingHTTPServer:
     handler = type(
         "BoundServeHandler",
         (ServeHandler,),
-        {"manager": manager, "skins": skins, "museum": museum},
+        {
+            "manager": manager,
+            "skins": skins,
+            "museum": museum,
+            "ui_state": ui_state,
+        },
     )
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -499,10 +560,19 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config(args.config)
     manager = build_session_manager(config)
-    skins = SkinManager(theme_name=config.theme)
+    # One shared UI-state document for skin selection and viz mode.
+    ui_state = UiStateStore()
+    skins = SkinManager(theme_name=config.theme, state_store=ui_state)
     museum = MuseumClient(skins, allow_nsfw=config.ui.show_nsfw)
     try:
-        server = create_server(manager, args.host, args.port, skins=skins, museum=museum)
+        server = create_server(
+            manager,
+            args.host,
+            args.port,
+            skins=skins,
+            museum=museum,
+            ui_state=ui_state,
+        )
     except OSError as exc:
         print(f"lofi-serve: cannot bind {args.host}:{args.port}: {exc}", flush=True)
         return 1

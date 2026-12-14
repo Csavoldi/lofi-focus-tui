@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -108,6 +109,9 @@ def get_error(base: str, path: str) -> tuple[int, dict]:
     return excinfo.value.code, json.loads(excinfo.value.read())
 
 
+HEX_COLOR = re.compile(r"^#[0-9a-f]{6}$")
+
+
 def test_skins_lists_builtin_themes(skins_daemon):
     base, _ = skins_daemon
     payload = get(base, "/skins")
@@ -128,6 +132,10 @@ def test_skins_lists_builtin_themes(skins_daemon):
     assert len(city["vis"]["scope"]) == 5
     assert city["vis"]["bg"] == "#121218"
     assert city["vis"]["peak"] == "#e8e2d2"
+    # Built-in skins ship no viscolor.txt: the grid stays the classic grey.
+    assert city["vis"]["grid"] == "#303030"
+    # Every built-in entry exposes vis.grid as a #rrggbb hex color.
+    assert all(HEX_COLOR.match(entry["vis"]["grid"]) for entry in skins)
 
 
 def test_skins_select_roundtrips_over_http(skins_daemon):
@@ -165,6 +173,8 @@ def test_skins_import_then_select_over_http(skins_daemon, tmp_path):
     skin_id = f"wsz:{md5_of(blob)}"
     assert imported["skin"]["id"] == skin_id
     assert imported["skin"]["source"] == "local"
+    # viscolor.txt line 2 ("1,2,3") reaches the vis payload as the grid color.
+    assert imported["skin"]["vis"]["grid"] == "#010203"
     assert (skins.cache_skins_dir / f"{md5_of(blob)}.wsz").is_file()
 
     listed = get(base, "/skins")
@@ -174,6 +184,41 @@ def test_skins_import_then_select_over_http(skins_daemon, tmp_path):
     selected = post(base, "/skins/select", {"skin_id": skin_id})
     assert selected["ok"] is True
     assert get(base, "/skins")["active_skin_id"] == skin_id
+
+
+def test_skins_imported_skin_exposes_grid_in_listing(skins_daemon, tmp_path):
+    """GET /skins must include vis.grid (#rrggbb) for imported .wsz skins,
+    parsed from viscolor.txt line 2, not just in the import response."""
+    base, _ = skins_daemon
+    blob = skin_blob()
+    source = tmp_path / "downloaded.wsz"
+    source.write_bytes(blob)
+    skin_id = f"wsz:{md5_of(blob)}"
+    post(base, "/skins/import", {"path": str(source)})
+
+    entry = next(
+        entry for entry in get(base, "/skins")["skins"] if entry["id"] == skin_id
+    )
+    assert entry["vis"]["grid"] == "#010203"
+    assert HEX_COLOR.match(entry["vis"]["grid"])
+
+
+def test_skins_imported_skin_without_viscolor_defaults_grid(skins_daemon, tmp_path):
+    """A .wsz with no VisColor.txt still exposes a #rrggbb grid (the default)."""
+    base, _ = skins_daemon
+    blob = make_wsz({"Pledit.TXT": FULL_PLEDIT.encode()})
+    source = tmp_path / "no_viscolor.wsz"
+    source.write_bytes(blob)
+    skin_id = f"wsz:{md5_of(blob)}"
+    imported = post(base, "/skins/import", {"path": str(source)})
+    assert imported["ok"] is True
+    assert imported["skin"]["vis"]["grid"] == "#303030"
+
+    entry = next(
+        entry for entry in get(base, "/skins")["skins"] if entry["id"] == skin_id
+    )
+    assert entry["vis"]["grid"] == "#303030"
+    assert HEX_COLOR.match(entry["vis"]["grid"])
 
 
 def test_skins_import_select_activates_in_one_call(skins_daemon, tmp_path):

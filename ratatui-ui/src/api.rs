@@ -48,9 +48,18 @@ pub struct Status {
     pub generation_error: Option<String>,
     pub queued_session_id: Option<String>,
     pub queued_preset: Option<String>,
+    /// Live playback format from the audio backend; `None` until reported.
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub channels: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+fn default_corr() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AudioMeter {
     pub active: bool,
@@ -58,6 +67,34 @@ pub struct AudioMeter {
     pub wave: Vec<f64>,
     pub rms: f64,
     pub peak: f64,
+    /// Right-channel waveform; empty on legacy mono payloads.
+    pub wave_r: Vec<f64>,
+    pub rms_l: f64,
+    pub rms_r: f64,
+    pub peak_l: f64,
+    pub peak_r: f64,
+    /// Stereo correlation in `-1.0..=1.0`; legacy mono payloads default to
+    /// 1.0 (perfectly correlated), which renders as a collapsed mirror.
+    #[serde(default = "default_corr")]
+    pub corr: f64,
+}
+
+impl Default for AudioMeter {
+    fn default() -> Self {
+        Self {
+            active: false,
+            bands: Vec::new(),
+            wave: Vec::new(),
+            rms: 0.0,
+            peak: 0.0,
+            wave_r: Vec::new(),
+            rms_l: 0.0,
+            rms_r: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            corr: default_corr(),
+        }
+    }
 }
 
 impl Status {
@@ -115,6 +152,10 @@ pub struct OptionsPayload {
     pub durations: Vec<i32>,
     pub themes: Vec<ThemeSpec>,
     pub default_theme: String,
+    /// Daemon-persisted visualizer mode ("spectrum" / "scope" / "vu" /
+    /// "mirror" / "off"); empty when the daemon has not stored one yet.
+    #[serde(default)]
+    pub viz_mode: String,
 }
 
 /// Palette block of a `/skins` entry — the full wire shape including the
@@ -136,12 +177,16 @@ pub struct SkinPaletteSpec {
     pub selected_bg: Option<String>,
 }
 
-/// Visualizer block of a `/skins` entry: panel background, peak cap, ramps.
+/// Visualizer block of a `/skins` entry: panel background, peak cap, ramps,
+/// and the optional grid-line color.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct VisSpec {
     pub bg: String,
     pub peak: String,
+    /// Grid-line color as `#rrggbb`; empty when the skin does not specify one.
+    #[serde(default)]
+    pub grid: String,
     pub spectrum: Vec<String>,
     pub scope: Vec<String>,
 }
@@ -292,6 +337,27 @@ impl Api {
 
     pub fn options(&self) -> Result<OptionsPayload, String> {
         Self::parse(self.get_value("/options")?, "options")
+    }
+
+    /// Persist the visualizer mode daemon-side so restarts keep the choice.
+    ///
+    /// Returns `Ok(false)` when the running daemon predates `POST /ui/viz`
+    /// (404/405/501): the endpoint is simply absent, which is not an error —
+    /// the TUI keeps working with its local mode and stays quiet.
+    pub fn set_viz_mode(&self, mode: &str) -> Result<bool, String> {
+        let response = self
+            .agent
+            .post(&self.url("/ui/viz"))
+            .send_json(&json!({"viz_mode": mode}));
+        match response {
+            Ok(response) => {
+                let value: Value = response.into_body().read_json().map_err(|e| e.to_string())?;
+                Self::check_ok(&value)?;
+                Ok(true)
+            }
+            Err(ureq::Error::StatusCode(code)) if matches!(code, 404 | 405 | 501) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     /// Available skins plus the active skin id.
@@ -471,6 +537,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_meter_deserializes_full_stereo_payload() {
+        let meter: AudioMeter = serde_json::from_str(
+            r#"{"active":true,"bands":[0.5,0.25],"wave":[0.1,-0.1],"rms":0.4,"peak":0.8,
+                "wave_r":[-0.2,0.3],"rms_l":0.5,"rms_r":0.3,"peak_l":0.9,"peak_r":0.7,
+                "corr":-0.25}"#,
+        )
+        .unwrap();
+        assert!(meter.active);
+        assert_eq!(meter.bands, vec![0.5, 0.25]);
+        assert_eq!(meter.wave, vec![0.1, -0.1]);
+        assert_eq!(meter.wave_r, vec![-0.2, 0.3]);
+        assert_eq!(meter.rms_l, 0.5);
+        assert_eq!(meter.rms_r, 0.3);
+        assert_eq!(meter.peak_l, 0.9);
+        assert_eq!(meter.peak_r, 0.7);
+        assert_eq!(meter.corr, -0.25);
+    }
+
+    #[test]
+    fn audio_meter_legacy_mono_payload_defaults_stereo_fields() {
+        // A daemon that predates the stereo meter omits every new field:
+        // corr must fall back to 1.0, the per-channel levels to 0.0, and
+        // wave_r to empty — never a panic or a missing-field error.
+        let meter: AudioMeter = serde_json::from_str(
+            r#"{"active":true,"bands":[0.5],"wave":[0.1],"rms":0.4,"peak":0.8}"#,
+        )
+        .unwrap();
+        assert!(meter.active);
+        assert_eq!(meter.rms, 0.4);
+        assert_eq!(meter.peak, 0.8);
+        assert_eq!(meter.corr, 1.0);
+        assert_eq!(meter.rms_l, 0.0);
+        assert_eq!(meter.rms_r, 0.0);
+        assert_eq!(meter.peak_l, 0.0);
+        assert_eq!(meter.peak_r, 0.0);
+        assert!(meter.wave_r.is_empty());
+        // the manual Default agrees with the serde fallbacks
+        let default = AudioMeter::default();
+        assert_eq!(default.corr, 1.0);
+        assert!(default.wave_r.is_empty());
+        assert!(!default.active);
+    }
+
+    #[test]
+    fn audio_meter_round_trips_through_serialization() {
+        let meter = AudioMeter {
+            active: true,
+            bands: vec![0.5],
+            wave: vec![0.1],
+            rms: 0.4,
+            peak: 0.8,
+            wave_r: vec![-0.1],
+            rms_l: 0.3,
+            rms_r: 0.2,
+            peak_l: 0.6,
+            peak_r: 0.5,
+            corr: 0.75,
+        };
+        let json = serde_json::to_string(&meter).unwrap();
+        let back: AudioMeter = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.corr, 0.75);
+        assert_eq!(back.wave_r, vec![-0.1]);
+        assert_eq!(back.rms_l, 0.3);
+    }
+
+    #[test]
     fn status_deserializes_full_payload() {
         let status: Status = serde_json::from_str(
             r#"{"state":"playing","message":"playing","active_session_id":"abc","progress":0.5,
@@ -570,5 +702,122 @@ mod tests {
         assert_eq!(encode_query("lofi beat"), "lofi+beat");
         assert_eq!(encode_query("a&b=c"), "a%26b%3Dc");
         assert_eq!(encode_query("ü"), "%C3%BC");
+    }
+
+    #[test]
+    fn status_deserializes_audio_format_fields() {
+        let status: Status =
+            serde_json::from_str(r#"{"state":"playing","sample_rate":44100,"channels":2}"#)
+                .unwrap();
+        assert_eq!(status.sample_rate, Some(44100));
+        assert_eq!(status.channels, Some(2));
+    }
+
+    #[test]
+    fn audio_format_fields_are_optional() {
+        // absent entirely
+        let status: Status = serde_json::from_str(r#"{"state":"idle"}"#).unwrap();
+        assert_eq!(status.sample_rate, None);
+        assert_eq!(status.channels, None);
+        // explicit nulls
+        let status: Status = serde_json::from_str(
+            r#"{"state":"idle","sample_rate":null,"channels":null}"#,
+        )
+        .unwrap();
+        assert_eq!(status.sample_rate, None);
+        assert_eq!(status.channels, None);
+    }
+
+    #[test]
+    fn vis_spec_grid_defaults_to_empty() {
+        let spec: VisSpec = serde_json::from_str(r##"{"grid":"#3a3f4b"}"##).unwrap();
+        assert_eq!(spec.grid, "#3a3f4b");
+        let spec: VisSpec = serde_json::from_str(r##"{"bg":"#121218"}"##).unwrap();
+        assert_eq!(spec.grid, "");
+    }
+
+    /// Minimal one-shot HTTP/1.1 server: replies `status_line` + `body` to the
+    /// first request and hands the raw request text back for assertions.
+    fn spawn_responder(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let headers_end = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|index| index + 4);
+                if let Some(end) = headers_end {
+                    let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&request).to_string());
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn set_viz_mode_posts_the_mode_and_reports_persistence() {
+        let (port, rx) = spawn_responder("HTTP/1.1 200 OK", r#"{"ok":true}"#);
+        let api = Api::new(&format!("http://127.0.0.1:{port}"));
+        assert_eq!(api.set_viz_mode("scope"), Ok(true));
+        let request = rx.recv().unwrap();
+        assert!(request.starts_with("POST /ui/viz "), "got: {request}");
+        // ureq pretty-prints the JSON body; parse it rather than match text
+        let body = request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default();
+        let parsed: Value = serde_json::from_str(body).unwrap_or_else(|e| {
+            panic!("body is not JSON ({e}): {body:?}");
+        });
+        assert_eq!(parsed["viz_mode"], "scope", "got: {request}");
+    }
+
+    #[test]
+    fn set_viz_mode_tolerates_a_missing_endpoint() {
+        // An older daemon without POST /ui/viz answers 404: not an error.
+        let (port, _rx) = spawn_responder("HTTP/1.1 404 Not Found", r#"{"error":"nope"}"#);
+        let api = Api::new(&format!("http://127.0.0.1:{port}"));
+        assert_eq!(api.set_viz_mode("scope"), Ok(false));
+    }
+
+    #[test]
+    fn set_viz_mode_surfaces_real_failures() {
+        let (port, _rx) = spawn_responder("HTTP/1.1 200 OK", r#"{"ok":false,"error":"bad mode"}"#);
+        let api = Api::new(&format!("http://127.0.0.1:{port}"));
+        let err = api.set_viz_mode("scope").unwrap_err();
+        assert!(err.contains("bad mode"), "got: {err}");
     }
 }

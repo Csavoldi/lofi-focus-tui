@@ -12,8 +12,31 @@ use crate::theme::{Palette, VisPalette};
 
 pub const EQ_BARS: usize = 96;
 
-/// Classic Winamp peak-hold gravity: how far each peak falls per visualizer tick.
-const PEAK_GRAVITY: f64 = 0.025;
+// Visualizer physics are wall-clock based (seconds), never per-tick, so the
+// animation looks identical at any frame rate and extra ticks — mouse moves,
+// key repeats — can never speed anything up.
+
+/// Bar chase time constants: quick attack so transients pop, smooth release
+/// so tails glide.
+const TAU_ATTACK: f64 = 0.03;
+const TAU_RELEASE: f64 = 0.12;
+/// Oscilloscope trace time constant — quick in both directions.
+const TAU_WAVE: f64 = 0.035;
+/// Peak-hold hang: how long a peak cap stays at its high point (seconds).
+const PEAK_HANG: f64 = 0.12;
+/// Peak gravity once the hang expires, in levels per second.
+const PEAK_GRAVITY_PER_SEC: f64 = 0.9;
+/// Per-tick delta clamp: guards against huge steps after a stall (tab
+/// switch, debugger pause) without freezing the animation.
+const DT_MIN: f64 = 0.001;
+const DT_MAX: f64 = 0.15;
+
+/// Exponential chase alpha for time constant `tau` over `dt` seconds:
+/// `1 - e^(-dt/tau)`. The same elapsed time always closes the same fraction
+/// of the gap, whatever the tick rate.
+fn smoothing_alpha(dt: f64, tau: f64) -> f64 {
+    1.0 - (-dt / tau).exp()
+}
 pub const MAX_PROMPT: usize = 512;
 pub const EXPORT_DEFAULT_DIR: &str = "~/Music/lofi-focus-tui";
 
@@ -43,21 +66,52 @@ impl VocalMode {
 pub enum VizMode {
     Spectrum,
     Oscilloscope,
+    StereoVu,
+    Mirror,
+    Off,
 }
 
 impl VizMode {
+    /// The five modes in cycle order — `'w'` / left-click walks this list
+    /// forward, right-click walks it backward.
+    pub const ALL: [VizMode; 5] = [
+        VizMode::Spectrum,
+        VizMode::Oscilloscope,
+        VizMode::StereoVu,
+        VizMode::Mirror,
+        VizMode::Off,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Spectrum => "spectrum",
             Self::Oscilloscope => "scope",
+            Self::StereoVu => "vu",
+            Self::Mirror => "mirror",
+            Self::Off => "off",
         }
     }
 
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Spectrum => Self::Oscilloscope,
-            Self::Oscilloscope => Self::Spectrum,
+    /// Maps a persisted mode name (from `/options`) back onto the enum;
+    /// unknown or missing values fall back to the spectrum default.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "scope" => Self::Oscilloscope,
+            "vu" => Self::StereoVu,
+            "mirror" => Self::Mirror,
+            "off" => Self::Off,
+            _ => Self::Spectrum,
         }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -101,6 +155,7 @@ pub enum Command {
     Resume,
     Stop,
     Restart,
+    SetVizMode(String),
     Volume(f64),
     Seek(f64),
     ToggleLoop,
@@ -215,7 +270,24 @@ pub struct App {
     pub meter_at: Option<Instant>,
     pub smooth_bands: [f64; EQ_BARS],
     pub smooth_wave: [f64; EQ_BARS],
+    /// Right-channel scope trace, smoothed with the same `TAU_WAVE`.
+    pub smooth_wave_r: [f64; EQ_BARS],
     pub eq_peaks: [f64; EQ_BARS],
+    /// Per-bar peak-hold hang timers: seconds left before gravity pulls the
+    /// cap down (reset to `PEAK_HANG` whenever a new high snaps the cap up).
+    pub peak_hangs: [f64; EQ_BARS],
+    /// Smoothed per-channel RMS for the stereo VU meters.
+    pub smooth_rms_l: f64,
+    pub smooth_rms_r: f64,
+    /// Peak-hold caps + hang timers for the stereo VU meters.
+    pub vu_peak_l: f64,
+    pub vu_peak_r: f64,
+    pub vu_hang_l: f64,
+    pub vu_hang_r: f64,
+    /// Smoothed stereo correlation in `-1.0..=1.0` (1.0 = mono-identical).
+    pub smooth_corr: f64,
+    /// Full-stage visualizer toggle (`W`); `Esc` collapses it again.
+    pub viz_expanded: bool,
     pub modal: Modal,
     pub records: Vec<Record>,
     pub export_draft: String,
@@ -240,6 +312,8 @@ pub struct App {
     pub skin_searched_query: String,
     last_state: String,
     last_queued_id: Option<String>,
+    /// Wall-clock anchor for the visualizer's dt-based physics.
+    last_vis_tick: Instant,
 }
 
 impl App {
@@ -254,6 +328,7 @@ impl App {
             .get(theme_idx)
             .map(Palette::from_spec)
             .unwrap_or_else(Palette::fallback);
+        let viz_mode = VizMode::from_name(&options.viz_mode);
         Self {
             status: Status::connecting(),
             status_at: std::time::Instant::now(),
@@ -268,12 +343,22 @@ impl App {
             prompt_draft: String::new(),
             cursor: 0,
             vocal_mode: VocalMode::Instrumental,
-            viz_mode: VizMode::Spectrum,
+            viz_mode,
             meter: AudioMeter::default(),
             meter_at: None,
             smooth_bands: [0.0; EQ_BARS],
             smooth_wave: [0.0; EQ_BARS],
+            smooth_wave_r: [0.0; EQ_BARS],
             eq_peaks: [0.0; EQ_BARS],
+            peak_hangs: [0.0; EQ_BARS],
+            smooth_rms_l: 0.0,
+            smooth_rms_r: 0.0,
+            vu_peak_l: 0.0,
+            vu_peak_r: 0.0,
+            vu_hang_l: 0.0,
+            vu_hang_r: 0.0,
+            smooth_corr: 1.0,
+            viz_expanded: false,
             modal: Modal::None,
             records: Vec::new(),
             export_draft: EXPORT_DEFAULT_DIR.to_string(),
@@ -298,6 +383,7 @@ impl App {
             skin_searched_query: String::new(),
             last_state: String::new(),
             last_queued_id: None,
+            last_vis_tick: Instant::now(),
         }
     }
 
@@ -329,11 +415,30 @@ impl App {
             .unwrap_or_else(|| "none".to_string())
     }
 
-    pub fn cycle_theme(&mut self) {
-        self.cycle_theme_step(1);
+    pub fn cycle_theme(&mut self, tx: &Sender<Command>) {
+        self.cycle_theme_step(1, tx);
     }
 
-    pub fn cycle_theme_step(&mut self, delta: i32) {
+    /// 't' and clicks/scrolls on the theme setting: with builtin skins
+    /// installed, cycle those (applying locally and syncing the daemon);
+    /// otherwise fall back to plain theme cycling.
+    pub fn cycle_theme_step(&mut self, delta: i32, tx: &Sender<Command>) {
+        let builtin: Vec<&SkinEntry> = self
+            .skins
+            .iter()
+            .filter(|skin| skin.source == "builtin")
+            .collect();
+        if !builtin.is_empty() {
+            let current = builtin
+                .iter()
+                .position(|skin| skin.id == self.active_skin_id)
+                .unwrap_or(0);
+            let next = Self::cycle_idx(builtin.len(), current, delta);
+            let entry = builtin[next].clone();
+            self.apply_skin(&entry, true);
+            self.send(tx, Command::SelectSkin(entry.id.clone()));
+            return;
+        }
         if self.options.themes.is_empty() {
             return;
         }
@@ -360,7 +465,7 @@ impl App {
         }
     }
 
-    pub fn cycle_setting(&mut self, field: SettingField, delta: i32) {
+    pub fn cycle_setting(&mut self, field: SettingField, delta: i32, tx: &Sender<Command>) {
         match field {
             SettingField::Focus => {
                 self.sel.focus = Self::cycle_idx(self.options.focus.len(), self.sel.focus, delta);
@@ -388,7 +493,7 @@ impl App {
             SettingField::VocalMode => {
                 self.vocal_mode = self.vocal_mode.toggle();
             }
-            SettingField::Theme => self.cycle_theme_step(delta),
+            SettingField::Theme => self.cycle_theme_step(delta, tx),
             SettingField::Prompt => self.begin_edit(),
         }
     }
@@ -486,33 +591,135 @@ impl App {
         src[lo] * (1.0 - frac) + src[hi] * frac
     }
 
+    /// Advance the visualizer by the wall-clock time since the last tick.
     pub fn tick_visualizer(&mut self) {
-        if self.status.state == "playing" && self.has_live_meter() {
-            for i in 0..EQ_BARS {
-                let target_band = Self::resample_linear(&self.meter.bands, EQ_BARS, i).clamp(0.0, 1.0);
-                let prev = self.smooth_bands[i];
-                let alpha = if target_band >= prev { 0.65 } else { 0.22 };
-                self.smooth_bands[i] = prev + (target_band - prev) * alpha;
-                self.eq_peaks[i] = target_band.max(self.eq_peaks[i] - PEAK_GRAVITY);
+        let dt = self
+            .last_vis_tick
+            .elapsed()
+            .as_secs_f64()
+            .clamp(DT_MIN, DT_MAX);
+        self.last_vis_tick = Instant::now();
+        self.tick_visualizer_dt(dt);
+    }
 
-                if !self.meter.wave.is_empty() {
-                    let target_wave =
-                        Self::resample_linear(&self.meter.wave, EQ_BARS, i).clamp(-1.0, 1.0);
-                    self.smooth_wave[i] += (target_wave - self.smooth_wave[i]) * 0.7;
-                }
-            }
-            return;
-        }
+    /// One deterministic physics step of `dt` seconds: exponential band chase
+    /// (fast attack, smooth release), peak-hold with hang + per-second
+    /// gravity, the oscilloscope traces (both channels), and the stereo VU /
+    /// correlation smoothing. Paused playback freezes everything.
+    pub fn tick_visualizer_dt(&mut self, dt: f64) {
         if self.status.state == "paused" {
             return;
         }
+        let live = self.status.state == "playing" && self.has_live_meter();
+        // Legacy mono payloads carry no `wave_r` / `rms_l` / `rms_r` /
+        // `peak_l` / `peak_r`: fall back to the mono values so both channels
+        // track the same signal instead of sitting at silence.
+        let wave_r_src: &[f64] = if !self.meter.wave_r.is_empty() {
+            &self.meter.wave_r
+        } else {
+            &self.meter.wave
+        };
+        let (rms_l, rms_r) = if self.meter.rms_l != 0.0 || self.meter.rms_r != 0.0 {
+            (self.meter.rms_l, self.meter.rms_r)
+        } else {
+            (self.meter.rms, self.meter.rms)
+        };
+        let (peak_l, peak_r) = if self.meter.peak_l != 0.0 || self.meter.peak_r != 0.0 {
+            (self.meter.peak_l, self.meter.peak_r)
+        } else {
+            (self.meter.peak, self.meter.peak)
+        };
         for i in 0..EQ_BARS {
-            self.smooth_bands[i] *= 0.78;
-            self.smooth_wave[i] *= 0.75;
-            self.eq_peaks[i] = (self.eq_peaks[i] - PEAK_GRAVITY).max(0.0);
+            let target = if live {
+                Self::resample_linear(&self.meter.bands, EQ_BARS, i).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let tau = if target >= self.smooth_bands[i] {
+                TAU_ATTACK
+            } else {
+                TAU_RELEASE
+            };
+            self.smooth_bands[i] += (target - self.smooth_bands[i]) * smoothing_alpha(dt, tau);
+
+            // Peak-hold: a new high snaps the cap up and restarts the hang;
+            // the hang absorbs the first PEAK_HANG seconds of quiet, then
+            // gravity pulls the cap down per second (never per tick).
+            if target >= self.eq_peaks[i] {
+                self.eq_peaks[i] = target;
+                self.peak_hangs[i] = PEAK_HANG;
+            } else {
+                let hung = self.peak_hangs[i].min(dt);
+                self.peak_hangs[i] -= hung;
+                self.eq_peaks[i] =
+                    (self.eq_peaks[i] - PEAK_GRAVITY_PER_SEC * (dt - hung)).max(0.0);
+            }
+
+            if live && !self.meter.wave.is_empty() {
+                let target_wave =
+                    Self::resample_linear(&self.meter.wave, EQ_BARS, i).clamp(-1.0, 1.0);
+                self.smooth_wave[i] +=
+                    (target_wave - self.smooth_wave[i]) * smoothing_alpha(dt, TAU_WAVE);
+            } else {
+                // No live waveform: let the trace flatline.
+                self.smooth_wave[i] *= (-dt / TAU_RELEASE).exp();
+            }
+
+            if live && !wave_r_src.is_empty() {
+                let target_wave_r =
+                    Self::resample_linear(wave_r_src, EQ_BARS, i).clamp(-1.0, 1.0);
+                self.smooth_wave_r[i] +=
+                    (target_wave_r - self.smooth_wave_r[i]) * smoothing_alpha(dt, TAU_WAVE);
+            } else {
+                self.smooth_wave_r[i] *= (-dt / TAU_RELEASE).exp();
+            }
+        }
+
+        // Stereo VU meters: per-channel RMS chase (attack/release) plus
+        // peak-hold caps with hang + gravity; both collapse to silence when
+        // playback stops.
+        let (rms_l_t, rms_r_t) = if live { (rms_l, rms_r) } else { (0.0, 0.0) };
+        let tau_l = if rms_l_t >= self.smooth_rms_l {
+            TAU_ATTACK
+        } else {
+            TAU_RELEASE
+        };
+        self.smooth_rms_l += (rms_l_t - self.smooth_rms_l) * smoothing_alpha(dt, tau_l);
+        let tau_r = if rms_r_t >= self.smooth_rms_r {
+            TAU_ATTACK
+        } else {
+            TAU_RELEASE
+        };
+        self.smooth_rms_r += (rms_r_t - self.smooth_rms_r) * smoothing_alpha(dt, tau_r);
+        let (peak_l_t, peak_r_t) = if live { (peak_l, peak_r) } else { (0.0, 0.0) };
+        (self.vu_peak_l, self.vu_hang_l) =
+            Self::peak_hold(self.vu_peak_l, self.vu_hang_l, peak_l_t, dt);
+        (self.vu_peak_r, self.vu_hang_r) =
+            Self::peak_hold(self.vu_peak_r, self.vu_hang_r, peak_r_t, dt);
+
+        // Correlation eases toward the live meter (clamped), decaying to 0
+        // when playback stops so the mirror view relaxes instead of freezing.
+        let corr_target = if live {
+            self.meter.corr.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.smooth_corr += (corr_target - self.smooth_corr) * smoothing_alpha(dt, TAU_RELEASE);
+    }
+
+    /// Peak-hold step shared by the stereo VU caps: a new high snaps the cap
+    /// up and restarts the hang; otherwise the hang drains first and then
+    /// gravity pulls the cap down per second (never below zero).
+    fn peak_hold(current: f64, hang: f64, target: f64, dt: f64) -> (f64, f64) {
+        if target >= current {
+            (target, PEAK_HANG)
+        } else {
+            let hung = hang.min(dt);
+            ((current - PEAK_GRAVITY_PER_SEC * (dt - hung)).max(0.0), hang - hung)
         }
     }
 
+    #[cfg(test)]
     pub fn eq_height(&self, i: usize) -> u8 {
         let state = self.status.state.as_str();
         let h = match state {
@@ -528,8 +735,56 @@ impl App {
     }
 
     /// Peak-hold height for bar `i`, on the same 0..=7 scale as `eq_height`.
+    #[cfg(test)]
     pub fn eq_peak_height(&self, i: usize) -> u8 {
         (self.eq_peaks[i].clamp(0.0, 1.0) * 7.0).round() as u8
+    }
+
+    /// Continuous 0..1 bar level for the multi-row visualizers — the same
+    /// state logic as `eq_height` but without the 0..7 quantization, so tall
+    /// bars keep a true vertical gradient across rows.
+    pub fn viz_bar_level(&self, i: usize) -> f64 {
+        let i = i.min(EQ_BARS - 1);
+        match self.status.state.as_str() {
+            "playing" => {
+                if self.has_live_meter() || self.meter_at.is_some() {
+                    self.smooth_bands[i].clamp(0.0, 1.0)
+                } else {
+                    // Pre-meter idle animation, same shape as `eq_live`.
+                    let t = self.now();
+                    let x = i as f64;
+                    let v = 3.5
+                        + 2.6 * (t * 1.7 + x * 0.55).sin() * (t * 0.9 + x * 0.23).cos()
+                        + 1.4 * (t * 2.6 + x * 1.13).sin();
+                    v.clamp(0.0, 7.0) / 7.0
+                }
+            }
+            "paused" => self.eq_snapshot[i] as f64 / 7.0,
+            "planning" | "generating" => {
+                let v = 2.0 + 1.6 * (self.now() * 0.8 + i as f64 * 0.4).sin();
+                v.clamp(0.0, 7.0) / 7.0
+            }
+            _ => 1.0 / 7.0,
+        }
+    }
+
+    /// True when the right-channel trace meaningfully differs from the left —
+    /// drives the dual-hue oscilloscope overlay. Legacy mono payloads (empty
+    /// `wave_r`) never count as stereo.
+    pub fn stereo_waves_differ(&self) -> bool {
+        if self.meter.wave_r.is_empty() {
+            return false;
+        }
+        self.smooth_wave
+            .iter()
+            .zip(self.smooth_wave_r.iter())
+            .any(|(l, r)| (l - r).abs() > 0.02)
+    }
+
+    /// Whether the meter thread should keep polling `/meter`: the Off mode
+    /// pauses polling entirely (mirrored onto the `viz_active` AtomicBool).
+    pub fn viz_meter_active(&self) -> bool {
+        self.viz_mode != VizMode::Off
     }
 
     pub fn update_eq_snapshot(&mut self) {
@@ -612,6 +867,15 @@ impl App {
         let _ = tx.send(cmd);
     }
 
+    /// Switch visualizer mode locally and persist it daemon-side so the
+    /// choice survives restarts. Fire-and-forget: real failures toast, a
+    /// daemon without the endpoint stays quiet.
+    fn set_viz_mode(&mut self, mode: VizMode, tx: &Sender<Command>) {
+        self.viz_mode = mode;
+        self.toast(format!("visualizer: {}", mode.as_str()), ToastKind::Info);
+        self.send(tx, Command::SetVizMode(mode.as_str().to_string()));
+    }
+
     pub fn on_key(&mut self, key: KeyEvent, tx: &Sender<Command>) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
@@ -652,11 +916,8 @@ impl App {
             KeyCode::Char('4') => self.sel.style = Self::cycle_idx(self.options.style.len(), self.sel.style, 1),
             KeyCode::Char('5') => self.sel.vibe = Self::cycle_idx(self.options.vibe.len(), self.sel.vibe, 1),
             KeyCode::Char('6') => self.sel.master = Self::cycle_idx(self.options.master.len(), self.sel.master, 1),
-            KeyCode::Char('t') => self.cycle_theme(),
-            KeyCode::Char('w') => {
-                self.viz_mode = self.viz_mode.toggle();
-                self.toast(format!("visualizer: {}", self.viz_mode.as_str()), ToastKind::Info);
-            }
+            KeyCode::Char('t') => self.cycle_theme(tx),
+            KeyCode::Char('w') => self.set_viz_mode(self.viz_mode.next(), tx),
             KeyCode::Char('[') => self.send(tx, Command::Volume(-0.1)),
             KeyCode::Char(']') => self.send(tx, Command::Volume(0.1)),
             KeyCode::Char(',') => self.send(tx, Command::Seek(-10.0)),
@@ -696,6 +957,11 @@ impl App {
                 );
             }
             KeyCode::Char('h') => self.modal = Modal::Guide { scroll: 0 },
+            // Shift+W expands the visualizer to full stage; Esc collapses it.
+            KeyCode::Char('W') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.viz_expanded = !self.viz_expanded;
+            }
+            KeyCode::Esc if self.viz_expanded => self.viz_expanded = false,
             _ => {}
         }
     }
@@ -825,7 +1091,7 @@ impl App {
                         | ClickTarget::SettingNext(f)
                             if f != SettingField::Prompt =>
                         {
-                            self.cycle_setting(f, delta);
+                            self.cycle_setting(f, delta, tx);
                         }
                         ClickTarget::VolumeBar => {
                             let step = if delta < 0 { 0.1 } else { -0.1 };
@@ -849,15 +1115,9 @@ impl App {
                         | ClickTarget::SettingNext(f)
                             if f != SettingField::Prompt =>
                         {
-                            self.cycle_setting(f, -1);
+                            self.cycle_setting(f, -1, tx);
                         }
-                        ClickTarget::Visualizer => {
-                            self.viz_mode = self.viz_mode.toggle();
-                            self.toast(
-                                format!("visualizer: {}", self.viz_mode.as_str()),
-                                ToastKind::Info,
-                            );
-                        }
+                        ClickTarget::Visualizer => self.set_viz_mode(self.viz_mode.prev(), tx),
                         _ => {}
                     }
                 }
@@ -865,17 +1125,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(region) = hit {
                     match region.target {
-                        ClickTarget::SettingPrev(f) => self.cycle_setting(f, -1),
+                        ClickTarget::SettingPrev(f) => self.cycle_setting(f, -1, tx),
                         ClickTarget::SettingNext(f) | ClickTarget::Setting(f) => {
-                            self.cycle_setting(f, 1);
+                            self.cycle_setting(f, 1, tx);
                         }
-                        ClickTarget::Visualizer => {
-                            self.viz_mode = self.viz_mode.toggle();
-                            self.toast(
-                                format!("visualizer: {}", self.viz_mode.as_str()),
-                                ToastKind::Info,
-                            );
-                        }
+                        ClickTarget::Visualizer => self.set_viz_mode(self.viz_mode.next(), tx),
                         ClickTarget::LoopToggle => self.send(tx, Command::ToggleLoop),
                         ClickTarget::TrackToggle => self.on_space(tx),
                         ClickTarget::VolumeBar => {
@@ -1728,13 +1982,74 @@ pub(crate) mod tests {
 
     #[test]
     fn theme_cycles_and_recolors() {
+        let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = test_app();
         assert_eq!(app.theme_name(), "city_pop");
-        app.cycle_theme();
+        app.cycle_theme(&tx);
         assert_eq!(app.theme_name(), "paper");
         assert_eq!(app.palette.accent, ratatui::style::Color::Rgb(0xc2, 0x70, 0x3d));
-        app.cycle_theme();
+        app.cycle_theme(&tx);
         assert_eq!(app.theme_name(), "city_pop");
+    }
+
+    #[test]
+    fn theme_key_cycles_builtin_skins_and_syncs_daemon() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.skins = vec![
+            skin_entry("builtin:city_pop", "city_pop", "builtin"),
+            skin_entry("builtin:paper", "paper", "builtin"),
+            skin_entry("builtin:neon", "neon", "builtin"),
+            skin_entry("wsz:custom", "Custom", "local"),
+        ];
+        app.active_skin_id = "builtin:city_pop".to_string();
+
+        app.on_key(key(KeyCode::Char('t')), &tx);
+        assert_eq!(app.active_skin_id, "builtin:paper");
+        assert!(!app.classic_chrome, "builtin skins keep classic chrome off");
+        assert!(matches!(rx.try_recv(), Ok(Command::SelectSkin(id)) if id == "builtin:paper"));
+        // builtin skins stay synced with the theme list ('t' ↔ skins)
+        assert_eq!(app.theme_name(), "paper");
+
+        // wraps through the builtin list, skipping non-builtin skins
+        app.on_key(key(KeyCode::Char('t')), &tx);
+        assert_eq!(app.active_skin_id, "builtin:neon");
+        app.on_key(key(KeyCode::Char('t')), &tx);
+        assert_eq!(app.active_skin_id, "builtin:city_pop");
+    }
+
+    #[test]
+    fn theme_setting_clicks_cycle_builtin_skins_too() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.skins = vec![
+            skin_entry("builtin:city_pop", "city_pop", "builtin"),
+            skin_entry("builtin:paper", "paper", "builtin"),
+        ];
+        app.active_skin_id = "builtin:city_pop".to_string();
+        render_for_test(&mut app);
+
+        let (col, row) = region_center(&app, ClickTarget::Setting(SettingField::Theme));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), col, row), &tx);
+        assert_eq!(app.active_skin_id, "builtin:paper");
+        app.on_mouse(mouse_ev(MouseEventKind::ScrollUp, col, row), &tx);
+        assert_eq!(app.active_skin_id, "builtin:city_pop");
+    }
+
+    #[test]
+    fn theme_falls_back_to_themes_without_builtin_skins() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        // skins exist, but none are builtin: 't' must keep cycling themes
+        app.skins = vec![skin_entry("wsz:custom", "Custom", "local")];
+        app.active_skin_id = "wsz:custom".to_string();
+        let before = app.theme_name();
+        app.cycle_theme(&tx);
+        assert_ne!(app.theme_name(), before);
+        assert_eq!(
+            app.active_skin_id, "wsz:custom",
+            "theme fallback must not touch the active skin"
+        );
     }
 
     #[test]
@@ -1800,14 +2115,154 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn key_w_toggles_viz_mode() {
-        let (tx, _rx) = std::sync::mpsc::channel();
+    fn key_w_cycles_all_five_viz_modes_and_persists_each() {
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut app = test_app();
         assert_eq!(app.viz_mode, VizMode::Spectrum);
-        app.on_key(key(KeyCode::Char('w')), &tx);
-        assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+        for expected in [
+            (VizMode::Oscilloscope, "scope"),
+            (VizMode::StereoVu, "vu"),
+            (VizMode::Mirror, "mirror"),
+            (VizMode::Off, "off"),
+            (VizMode::Spectrum, "spectrum"),
+        ] {
+            app.on_key(key(KeyCode::Char('w')), &tx);
+            assert_eq!(app.viz_mode, expected.0);
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == expected.1),
+                "'w' must persist {}",
+                expected.1
+            );
+        }
+    }
+
+    #[test]
+    fn off_mode_pauses_meter_polling() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert!(
+            app.viz_meter_active(),
+            "spectrum mode keeps the /meter loop polling"
+        );
+        // cycle spectrum -> scope -> vu -> mirror -> off with 'w'
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Char('w')), &tx);
+        }
+        assert_eq!(app.viz_mode, VizMode::Off);
+        assert!(
+            !app.viz_meter_active(),
+            "Off mode must pause /meter polling (viz_active AtomicBool)"
+        );
+        // cycling back on resumes polling
         app.on_key(key(KeyCode::Char('w')), &tx);
         assert_eq!(app.viz_mode, VizMode::Spectrum);
+        assert!(app.viz_meter_active(), "leaving Off resumes /meter polling");
+    }
+
+    #[test]
+    fn right_click_on_visualizer_cycles_viz_mode_backward() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+        let (col, row) = region_center(&app, ClickTarget::Visualizer);
+        // Spectrum -> prev() wraps to the last mode (Off)
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Right), col, row), &tx);
+        assert_eq!(app.viz_mode, VizMode::Off);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "off"));
+        // Off -> prev() -> Mirror
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Right), col, row), &tx);
+        assert_eq!(app.viz_mode, VizMode::Mirror);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "mirror"));
+    }
+
+    #[test]
+    fn shift_w_expands_full_stage_and_esc_collapses() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        assert!(!app.viz_expanded);
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            &tx,
+        );
+        assert!(app.viz_expanded, "Shift+W expands the visualizer");
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            &tx,
+        );
+        assert!(!app.viz_expanded, "Shift+W toggles back");
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            &tx,
+        );
+        app.on_key(key(KeyCode::Esc), &tx);
+        assert!(!app.viz_expanded, "Esc collapses the full stage");
+        // Ctrl+W must NOT expand (guard excludes CONTROL); plain 'w' still cycles viz
+        let before = app.viz_mode;
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(!app.viz_expanded);
+        assert_eq!(app.viz_mode, before);
+    }
+
+    #[test]
+    fn keybar_w_slash_w_pill_click_cycles_viz_mode() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+        // the "w/W viz" pill keeps the clickable hit region of the old "w" pill
+        let (col, row) = region_center(&app, ClickTarget::KeyAction('w'));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), col, row), &tx);
+        assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "scope"));
+    }
+
+    #[test]
+    fn visualizer_clicks_persist_viz_mode() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+        let (col, row) = region_center(&app, ClickTarget::Visualizer);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), col, row), &tx);
+        assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "scope"));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Right), col, row), &tx);
+        assert_eq!(app.viz_mode, VizMode::Spectrum);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "spectrum"));
+    }
+
+    #[test]
+    fn initial_viz_mode_comes_from_options() {
+        let mut options = test_options();
+        options.viz_mode = "scope".to_string();
+        assert_eq!(App::new(options).viz_mode, VizMode::Oscilloscope);
+        // missing or unknown values fall back to the spectrum default
+        assert_eq!(App::new(test_options()).viz_mode, VizMode::Spectrum);
+        let mut options = test_options();
+        options.viz_mode = "hologram".to_string();
+        assert_eq!(App::new(options).viz_mode, VizMode::Spectrum);
+    }
+
+    #[test]
+    fn keybar_pills_click_skins_and_chrome() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        render_for_test(&mut app);
+
+        // the 'k skins' pill opens the skins modal
+        let (kx, ky) = region_center(&app, ClickTarget::KeyAction('k'));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), kx, ky), &tx);
+        assert!(matches!(app.modal, Modal::Skins { .. }));
+
+        // the uppercase 'C chrome' pill toggles classic chrome both ways
+        app.modal = Modal::None;
+        render_for_test(&mut app);
+        let (cx, cy) = region_center(&app, ClickTarget::KeyAction('C'));
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), cx, cy), &tx);
+        assert!(app.classic_chrome);
+        app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), cx, cy), &tx);
+        assert!(!app.classic_chrome);
     }
 
     #[test]
@@ -1824,19 +2279,21 @@ pub(crate) mod tests {
             wave: vec![0.0, 0.8, -0.8, 0.2],
             rms: 0.4,
             peak: 0.8,
+            ..Default::default()
         });
         for _ in 0..8 {
-            app.tick_visualizer();
+            app.tick_visualizer_dt(0.05);
         }
         assert!(app.eq_height(2) > app.eq_height(EQ_BARS - 4));
         assert!(app.smooth_wave.iter().any(|w| w.abs() > 0.1));
 
+        // meter goes quiet: bands collapse back toward zero
         app.apply_meter(AudioMeter {
             active: false,
             ..Default::default()
         });
         let before = app.smooth_bands[2];
-        app.tick_visualizer();
+        app.tick_visualizer_dt(0.05);
         assert!(app.smooth_bands[2] < before);
     }
 
@@ -1850,17 +2307,19 @@ pub(crate) mod tests {
             wave: vec![0.0; 4],
             rms: 0.5,
             peak: 1.0,
+            ..Default::default()
         });
-        app.tick_visualizer();
+        app.tick_visualizer_dt(0.05);
         assert!(
             app.eq_peaks[2] > 0.9,
             "peak should snap up to the live level"
         );
         assert!(app.eq_peaks.iter().all(|p| *p <= 1.0));
+        assert!(app.peak_hangs.iter().all(|h| *h >= 0.0));
     }
 
     #[test]
-    fn eq_peaks_decay_with_gravity_when_silence() {
+    fn eq_peaks_hold_then_fall_with_gravity() {
         let mut app = test_app();
         app.status.state = "playing".to_string();
         app.apply_meter(AudioMeter {
@@ -1869,24 +2328,122 @@ pub(crate) mod tests {
             wave: vec![],
             rms: 0.5,
             peak: 1.0,
-        });
-        app.tick_visualizer();
-        let start = app.eq_peaks[2];
-        assert!(start > 0.9);
-        app.apply_meter(AudioMeter {
-            active: false,
             ..Default::default()
         });
-        for _ in 0..20 {
-            app.tick_visualizer();
+        app.tick_visualizer_dt(0.05);
+        let start = app.eq_peaks[2];
+        assert!(start > 0.9);
+
+        // quiet signal: the cap hangs at its high point for ~0.12s …
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![0.0; 32],
+            wave: vec![],
+            rms: 0.0,
+            peak: 0.0,
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            app.tick_visualizer_dt(0.05);
         }
-        let end = app.eq_peaks[2];
-        assert!(end < start, "peak must fall with gravity");
-        assert!(
-            (0.4..0.6).contains(&end),
-            "20 ticks at 0.025 gravity ≈ 0.5, got {end}"
-        );
+        assert_eq!(app.eq_peaks[2], start, "peak-hold hang keeps the cap up");
+
+        // … then gravity pulls it down, per second, never below zero
+        app.tick_visualizer_dt(0.05);
+        assert!(app.eq_peaks[2] < start, "peak must fall with gravity");
+        for _ in 0..60 {
+            app.tick_visualizer_dt(0.05);
+        }
+        assert_eq!(app.eq_peaks[2], 0.0);
         assert!(app.eq_peaks.iter().all(|p| *p >= 0.0));
+        assert!(app.peak_hangs.iter().all(|h| *h >= 0.0));
+    }
+
+    #[test]
+    fn visualizer_physics_are_time_based_not_tick_based() {
+        // The same elapsed wall-clock time must produce the same state no
+        // matter how many ticks it was split into.
+        let chase = |steps: &[f64]| {
+            let mut app = test_app();
+            app.status.state = "playing".to_string();
+            app.apply_meter(AudioMeter {
+                active: true,
+                bands: vec![1.0; 32],
+                wave: vec![],
+                rms: 0.0,
+                peak: 0.0,
+                ..Default::default()
+            });
+            for dt in steps {
+                app.tick_visualizer_dt(*dt);
+            }
+            app.smooth_bands[2]
+        };
+        // 0.30s of chase in two coarse steps vs ten fine ones
+        let coarse = chase(&[0.15; 2]);
+        let fine = chase(&[0.03; 10]);
+        assert!(
+            (coarse - fine).abs() < 1e-9,
+            "coarse {coarse} vs fine {fine}"
+        );
+        assert!(coarse > 0.99, "0.3s at tau_attack=0.03 should nearly converge");
+
+        // peak decay over an identical 0.24s of quiet signal
+        let fall = |steps: &[f64]| {
+            let mut app = test_app();
+            app.status.state = "playing".to_string();
+            app.apply_meter(AudioMeter {
+                active: true,
+                bands: vec![1.0; 32],
+                wave: vec![],
+                rms: 0.5,
+                peak: 1.0,
+                ..Default::default()
+            });
+            app.tick_visualizer_dt(0.05); // snap the peak up
+            app.apply_meter(AudioMeter {
+                active: true,
+                bands: vec![0.0; 32],
+                wave: vec![],
+                rms: 0.0,
+                peak: 0.0,
+                ..Default::default()
+            });
+            for dt in steps {
+                app.tick_visualizer_dt(*dt);
+            }
+            app.eq_peaks[2]
+        };
+        // 0.24s of quiet: the 0.12s hang drains in 2 coarse / 4 fine steps,
+        // then identical per-second gravity — the totals must match.
+        let coarse_fall = fall(&[0.06; 4]);
+        let fine_fall = fall(&[0.03; 8]);
+        assert!(
+            (coarse_fall - fine_fall).abs() < 1e-9,
+            "coarse {coarse_fall} vs fine {fine_fall}"
+        );
+        assert!(coarse_fall < 0.95, "gravity should have pulled the peak down");
+    }
+
+    #[test]
+    fn tick_visualizer_advances_with_wall_clock_dt() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![],
+            rms: 0.5,
+            peak: 1.0,
+            ..Default::default()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.tick_visualizer();
+        // dt ≈ 0.03s at tau_attack=0.03 → the bars chase most of the way up
+        assert!(
+            app.smooth_bands[2] > 0.5,
+            "wall-clock dt should drive the chase"
+        );
     }
 
     #[test]
@@ -2009,6 +2566,8 @@ pub(crate) mod tests {
         let (vx, vy) = region_center(&app, ClickTarget::Visualizer);
         app.on_mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), vx, vy), &tx);
         assert_eq!(app.viz_mode, VizMode::Oscilloscope);
+        // viz clicks persist the mode daemon-side before anything else
+        assert!(matches!(rx.try_recv(), Ok(Command::SetVizMode(mode)) if mode == "scope"));
 
         let (rx_col, rx_row) = region_center(&app, ClickTarget::RecentSession(0));
         app.on_mouse(
@@ -2475,5 +3034,362 @@ pub(crate) mod tests {
             panic!("modal closed");
         };
         assert_eq!(scroll, 2, "scroll must clamp at the last result");
+    }
+
+    // ── Stereo VU physics ──────────────────────────────────────────────
+    // Deterministic `tick_visualizer_dt` coverage for the per-channel RMS
+    // chase, the VU peak-hold caps, the right-channel scope trace, and the
+    // correlation easer — plus the pause-freeze / stop-decay behaviour.
+
+    /// A loud, fully-populated stereo meter (live: active + non-empty bands).
+    fn hot_stereo_meter() -> AudioMeter {
+        AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![0.5; 32],
+            wave_r: vec![-0.5; 32],
+            rms_l: 0.8,
+            rms_r: 0.4,
+            peak_l: 0.9,
+            peak_r: 0.6,
+            corr: 0.8,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vu_stereo_rms_chases_left_and_right_independently() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            rms_l: 0.9,
+            rms_r: 0.1,
+            ..Default::default()
+        });
+        let dt = 0.03;
+        let alpha = smoothing_alpha(dt, TAU_ATTACK);
+        app.tick_visualizer_dt(dt);
+        let l1 = 0.9 * alpha;
+        let r1 = 0.1 * alpha;
+        assert!((app.smooth_rms_l - l1).abs() < 1e-12);
+        assert!((app.smooth_rms_r - r1).abs() < 1e-12);
+        assert!(
+            app.smooth_rms_l > app.smooth_rms_r,
+            "channels must chase their own targets"
+        );
+
+        // Left goes quiet while the right keeps sounding: release tau on L,
+        // attack tau on R — the two channels must not share a level.
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            rms_l: 0.0,
+            rms_r: 0.1,
+            ..Default::default()
+        });
+        app.tick_visualizer_dt(dt);
+        let l2 = l1 * (1.0 - smoothing_alpha(dt, TAU_RELEASE));
+        let r2 = r1 + (0.1 - r1) * smoothing_alpha(dt, TAU_ATTACK);
+        assert!(
+            (app.smooth_rms_l - l2).abs() < 1e-12,
+            "quiet L must glide down on the release tau"
+        );
+        assert!(
+            (app.smooth_rms_r - r2).abs() < 1e-12,
+            "loud R must keep chasing up on the attack tau"
+        );
+        assert!(app.smooth_rms_l > app.smooth_rms_r);
+    }
+
+    #[test]
+    fn vu_stereo_rms_falls_back_to_mono_rms_and_peak() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        // Legacy mono payload: stereo fields are all zero, so both channels
+        // must track `rms` / `peak` instead of sitting at silence.
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            rms: 0.5,
+            peak: 1.0,
+            ..Default::default()
+        });
+        let dt = 0.03;
+        app.tick_visualizer_dt(dt);
+        let expected = 0.5 * smoothing_alpha(dt, TAU_ATTACK);
+        assert!(
+            (app.smooth_rms_l - expected).abs() < 1e-12,
+            "L must chase the mono rms"
+        );
+        assert_eq!(
+            app.smooth_rms_l, app.smooth_rms_r,
+            "mono fallback drives both channels identically"
+        );
+        assert_eq!(app.vu_peak_l, 1.0, "mono peak snaps the L cap up");
+        assert_eq!(app.vu_peak_r, 1.0, "mono peak snaps the R cap up");
+        assert_eq!(app.vu_hang_l, PEAK_HANG);
+        assert_eq!(app.vu_hang_r, PEAK_HANG);
+    }
+
+    #[test]
+    fn vu_peaks_hold_then_decay_with_gravity() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            rms_l: 0.5,
+            rms_r: 0.5,
+            peak_l: 0.8,
+            peak_r: 1.0,
+            ..Default::default()
+        });
+        app.tick_visualizer_dt(0.05);
+        assert_eq!(app.vu_peak_l, 0.8, "new high snaps the L cap up");
+        assert_eq!(app.vu_peak_r, 1.0, "new high snaps the R cap up");
+
+        // Quiet signal: the 0.12s hang keeps both caps pinned at the peak …
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![0.0; 32],
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            app.tick_visualizer_dt(0.05);
+        }
+        assert_eq!(app.vu_peak_l, 0.8, "peak-hold hang keeps the L cap up");
+        assert_eq!(app.vu_peak_r, 1.0, "peak-hold hang keeps the R cap up");
+        assert!(app.vu_hang_l > 0.0 && app.vu_hang_r > 0.0);
+
+        // … then gravity pulls the caps down per second (0.03s of the third
+        // tick falls past the remaining hang), never below zero.
+        let hang_left = PEAK_HANG - 0.10;
+        app.tick_visualizer_dt(0.05);
+        assert!(
+            (app.vu_peak_l - (0.8 - PEAK_GRAVITY_PER_SEC * (0.05 - hang_left))).abs() < 1e-12,
+            "L cap must fall by gravity * (dt - hung hang)"
+        );
+        assert!(
+            (app.vu_peak_r - (1.0 - PEAK_GRAVITY_PER_SEC * (0.05 - hang_left))).abs() < 1e-12,
+            "R cap must fall by gravity * (dt - hung hang)"
+        );
+        assert_eq!(app.vu_hang_l, 0.0);
+
+        for _ in 0..200 {
+            app.tick_visualizer_dt(0.05);
+        }
+        assert_eq!(app.vu_peak_l, 0.0, "gravity floor never goes negative");
+        assert_eq!(app.vu_peak_r, 0.0);
+    }
+
+    #[test]
+    fn smooth_corr_eases_toward_clamped_meter_correlation() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.smooth_corr = 0.0;
+        // Out-of-range corr must clamp to +1.0 before easing toward it.
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            corr: 2.5,
+            ..Default::default()
+        });
+        let dt = 0.15;
+        let alpha = smoothing_alpha(dt, TAU_RELEASE);
+        app.tick_visualizer_dt(dt);
+        assert!(
+            (app.smooth_corr - alpha).abs() < 1e-12,
+            "corr=2.5 must ease toward the clamped +1.0 target"
+        );
+        assert!(app.smooth_corr <= 1.0);
+
+        // Out-of-range the other way: clamp to -1.0.
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            corr: -2.5,
+            ..Default::default()
+        });
+        app.smooth_corr = 0.0;
+        app.tick_visualizer_dt(dt);
+        assert!(
+            (app.smooth_corr + alpha).abs() < 1e-12,
+            "corr=-2.5 must ease toward the clamped -1.0 target"
+        );
+        assert!(app.smooth_corr >= -1.0);
+    }
+
+    #[test]
+    fn smooth_wave_r_tracks_right_channel_and_falls_back_to_mono() {
+        // Stereo payload: L and R traces chase their own waveforms.
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![-0.6; 32],
+            wave_r: vec![0.9; 32],
+            ..Default::default()
+        });
+        let dt = 0.05;
+        let alpha = smoothing_alpha(dt, TAU_WAVE);
+        app.tick_visualizer_dt(dt);
+        assert!(
+            (app.smooth_wave[0] + 0.6 * alpha).abs() < 1e-12,
+            "L trace chases meter.wave"
+        );
+        assert!(
+            (app.smooth_wave_r[0] - 0.9 * alpha).abs() < 1e-12,
+            "R trace chases meter.wave_r"
+        );
+        assert!(
+            app.smooth_wave_r
+                .iter()
+                .zip(app.smooth_wave.iter())
+                .all(|(r, l)| (r - l).abs() > 0.5),
+            "opposite-sign channels must stay on separate traces"
+        );
+
+        // Legacy mono payload (empty `wave_r`): the R trace mirrors `wave`.
+        let mut mono = test_app();
+        mono.status.state = "playing".to_string();
+        mono.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            wave: vec![0.3; 32],
+            ..Default::default()
+        });
+        mono.tick_visualizer_dt(dt);
+        for i in 0..EQ_BARS {
+            assert!(
+                (mono.smooth_wave_r[i] - mono.smooth_wave[i]).abs() < 1e-12,
+                "empty wave_r must fall back to the mono wave at bar {i}"
+            );
+        }
+
+        // Live but no waveform at all: the R trace flatlines toward silence.
+        let mut flat = test_app();
+        flat.status.state = "playing".to_string();
+        flat.smooth_wave_r[3] = 1.0;
+        flat.apply_meter(AudioMeter {
+            active: true,
+            bands: vec![1.0; 32],
+            ..Default::default()
+        });
+        flat.tick_visualizer_dt(dt);
+        assert!(
+            (flat.smooth_wave_r[3] - (-dt / TAU_RELEASE).exp()).abs() < 1e-12,
+            "trace without waveform must decay exponentially"
+        );
+        assert!(flat.smooth_wave_r[3] < 1.0);
+    }
+
+    #[test]
+    fn paused_state_freezes_all_stereo_visualizer_fields() {
+        let mut app = test_app();
+        app.status.state = "playing".to_string();
+        app.apply_meter(hot_stereo_meter());
+        for _ in 0..6 {
+            app.tick_visualizer_dt(0.05);
+        }
+        let snap = (
+            app.smooth_rms_l,
+            app.smooth_rms_r,
+            app.vu_peak_l,
+            app.vu_peak_r,
+            app.vu_hang_l,
+            app.vu_hang_r,
+            app.smooth_corr,
+            app.smooth_wave[0],
+            app.smooth_wave_r[0],
+            app.smooth_wave_r[48],
+        );
+        assert!(
+            snap.0 > 0.1 && snap.1 > 0.05,
+            "hot state must be non-trivial"
+        );
+
+        // Paused: `tick_visualizer_dt` returns early — every field must stay
+        // bit-for-bit identical no matter how many (or how coarse) the ticks.
+        app.status.state = "paused".to_string();
+        for _ in 0..10 {
+            app.tick_visualizer_dt(0.15);
+        }
+        assert_eq!(
+            (
+                app.smooth_rms_l,
+                app.smooth_rms_r,
+                app.vu_peak_l,
+                app.vu_peak_r,
+                app.vu_hang_l,
+                app.vu_hang_r,
+                app.smooth_corr,
+                app.smooth_wave[0],
+                app.smooth_wave_r[0],
+                app.smooth_wave_r[48],
+            ),
+            snap,
+            "paused must freeze every stereo field"
+        );
+    }
+
+    #[test]
+    fn idle_and_stopped_states_decay_stereo_visualizer_to_silence() {
+        for state in ["idle", "stopped"] {
+            let mut app = test_app();
+            app.status.state = "playing".to_string();
+            app.apply_meter(hot_stereo_meter());
+            for _ in 0..6 {
+                app.tick_visualizer_dt(0.05);
+            }
+            let hot = (
+                app.smooth_rms_l,
+                app.smooth_rms_r,
+                app.vu_peak_l,
+                app.smooth_corr,
+                app.smooth_wave_r[0].abs(),
+            );
+            assert!(hot.0 > 0.1 && hot.1 > 0.05, "hot state must be non-trivial");
+
+            // Stop state takes over: targets collapse to silence and the
+            // correlation eases back toward its neutral 0.0 (not 1.0 — the
+            // mirror view relaxes instead of freezing).
+            app.status.state = state.to_string();
+            app.tick_visualizer_dt(0.05);
+            assert!(app.smooth_rms_l < hot.0, "L RMS decays when {state}");
+            assert!(app.smooth_rms_r < hot.1, "R RMS decays when {state}");
+            assert!(
+                app.smooth_corr < hot.3 && app.smooth_corr > 0.0,
+                "corr relaxes toward 0 when {state}"
+            );
+            assert!(
+                app.smooth_wave_r[0].abs() < hot.4,
+                "R trace flatlines when {state}"
+            );
+
+            // The caps hang briefly, then gravity pulls them to the floor.
+            app.tick_visualizer_dt(0.05);
+            app.tick_visualizer_dt(0.05);
+            assert!(
+                app.vu_peak_l < hot.2,
+                "L cap must fall once the hang expires when {state}"
+            );
+
+            // Long-run: everything converges to silence, peaks floor at 0.
+            for _ in 0..200 {
+                app.tick_visualizer_dt(0.05);
+            }
+            assert!(app.smooth_rms_l.abs() < 1e-6, "L RMS silent when {state}");
+            assert!(app.smooth_rms_r.abs() < 1e-6, "R RMS silent when {state}");
+            assert!(app.smooth_corr.abs() < 1e-6, "corr neutral when {state}");
+            assert_eq!(app.vu_peak_l, 0.0, "L cap floors at 0 when {state}");
+            assert_eq!(app.vu_peak_r, 0.0, "R cap floors at 0 when {state}");
+            assert!(
+                app.smooth_wave_r.iter().all(|w| w.abs() < 1e-6),
+                "R trace silent when {state}"
+            );
+        }
     }
 }

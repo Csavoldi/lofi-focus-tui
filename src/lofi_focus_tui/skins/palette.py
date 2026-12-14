@@ -234,6 +234,7 @@ class VisPalette:
     peak: str
     spectrum: tuple[str, ...]  # 16 stops, bottom-to-top
     scope: tuple[str, ...]  # 5 waveform colors
+    grid: str = "#303030"  # viscolor.txt line 2 (analyzer grid dots)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -241,6 +242,7 @@ class VisPalette:
             "peak": self.peak,
             "spectrum": list(self.spectrum),
             "scope": list(self.scope),
+            "grid": self.grid,
         }
 
 
@@ -251,6 +253,7 @@ def build_vis(colors: SkinColors) -> VisPalette:
         peak=hex_of(colors.peak),
         spectrum=tuple(hex_of(stop) for stop in colors.spectrum),
         scope=tuple(hex_of(color) for color in colors.scope),
+        grid=hex_of(colors.grid),
     )
 
 

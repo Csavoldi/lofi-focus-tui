@@ -103,6 +103,25 @@ class PlaybackManager:
         return self.player.duration_seconds() if self.current is not None else 0.0
 
     @property
+    def sample_rate(self) -> int | None:
+        """Sample rate of the loaded track, or None when nothing is loaded."""
+        result = self.current
+        if result is None:
+            return None
+        return int(result.sample_rate)
+
+    @property
+    def channels(self) -> int | None:
+        """Channel count of the loaded track (1 = mono), or None when empty."""
+        result = self.current
+        if result is None:
+            return None
+        shape = getattr(result.audio, "shape", None)
+        if shape is None:
+            return None
+        return int(shape[1]) if len(shape) > 1 else 1
+
+    @property
     def finished(self) -> bool:
         if self.current is None or self.paused or self.loop:
             return False
