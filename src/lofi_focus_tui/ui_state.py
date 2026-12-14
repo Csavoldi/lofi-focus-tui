@@ -19,10 +19,16 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from lofi_focus_tui.audio.cache import default_cache_dir
 
 __all__ = [
+    "DEFAULT_VIZ_MODE",
+    "VIZ_MODES",
     "UiState",
     "UiStateStore",
     "default_ui_state_path",
 ]
+
+# Visualizer modes accepted by POST /ui/viz and reported via GET /options.
+VIZ_MODES: tuple[str, ...] = ("spectrum", "scope", "vu", "mirror", "off")
+DEFAULT_VIZ_MODE = "spectrum"
 
 
 def default_ui_state_path() -> Path:
@@ -50,6 +56,10 @@ class UiState(BaseModel):
     drums_choice: str | None = None
     bass_choice: str | None = None
     vocal_mode: Literal["instrumental", "vocals"] = "instrumental"
+    # Active skin id (e.g. "builtin:city_pop" or "wsz:<md5>"); None = built-in.
+    skin: str | None = None
+    # Visualizer mode for the ratatui frontend (see :data:`VIZ_MODES`).
+    viz_mode: Literal["spectrum", "scope", "vu", "mirror", "off"] = DEFAULT_VIZ_MODE
 
 
 class UiStateStore:

@@ -16,7 +16,18 @@ from lofi_focus_tui.options import (
 
 
 def test_catalogs_expose_expected_values_and_descriptions():
-    assert set(FOCUS_OPTIONS) == {"deep_work", "reading", "coding", "wind_down"}
+    assert set(FOCUS_OPTIONS) == {
+        "deep_work",
+        "reading",
+        "coding",
+        "wind_down",
+        "creative_flow",
+        "study",
+        "sprint",
+        "late_night",
+        "meditation",
+        "workout",
+    }
     assert set(PRESET_OPTIONS) == {
         "classic_lofi",
         "neo_soul",
@@ -31,6 +42,24 @@ def test_catalogs_expose_expected_values_and_descriptions():
         "deep_dubstep",
         "bass_house",
         "uk_garage",
+        "liquid_dnb",
+        "melodic_techno",
+        "deep_house",
+        "afro_house",
+        "breakbeat",
+        "vaporwave",
+        "chillhop",
+        "bossa_nova",
+        "trip_hop",
+        "acoustic_folk",
+        "downtempo",
+        "dark_ambient",
+        "neurofunk",
+        "riddim",
+        "jungle",
+        "phonk",
+        "tech_house",
+        "psytrance",
     }
     assert set(ENERGY_OPTIONS) == set(EnergyLevel)
     assert set(STYLE_OPTIONS) == {
@@ -42,12 +71,22 @@ def test_catalogs_expose_expected_values_and_descriptions():
         "neon, retro",
         "club, sub_bass",
         "acid, glitch",
+        "dub, reverb",
+        "liquid, atmospheric",
+        "analog, warmth",
+        "dark, warehouse",
+        "tropical, percussion",
+        "cinematic, lush",
+        "soundsystem, heavy",
+        "rave, euphoric",
+        "organic, acoustic",
+        "hazy, ethereal",
     }
 
-    assert len(FOCUS_OPTIONS) == 4
-    assert len(PRESET_OPTIONS) == 13
-    assert len(ENERGY_OPTIONS) == 3
-    assert len(STYLE_OPTIONS) == 8
+    assert len(FOCUS_OPTIONS) == 10
+    assert len(PRESET_OPTIONS) == 31
+    assert len(ENERGY_OPTIONS) == 6
+    assert len(STYLE_OPTIONS) == 18
     for catalog in (FOCUS_OPTIONS, PRESET_OPTIONS, ENERGY_OPTIONS, STYLE_OPTIONS):
         assert all(option.description for option in catalog.values())
 
@@ -70,6 +109,12 @@ def test_catalog_descriptions_are_exact():
         "reading": "spacious, calm, gentle pulse",
         "coding": "forward momentum and a steady groove",
         "wind_down": "soft, slow decompression",
+        "creative_flow": "expansive, inspiring, gently evolving ideas",
+        "study": "clear, structured, steady retention",
+        "sprint": "brisk, locked-in, deadline momentum",
+        "late_night": "nocturnal, velvety, quiet after-hours focus",
+        "meditation": "still, breath-paced, near-beatless calm",
+        "workout": "high-drive, punchy, relentless physical energy",
     }
     assert {
         value: option.description for value, option in PRESET_OPTIONS.items()
@@ -87,13 +132,34 @@ def test_catalog_descriptions_are_exact():
         "deep_dubstep": "heavy wobble bass, dark sub, half-time snap",
         "bass_house": "bouncy sidechain bass, chunky stabs, club kick",
         "uk_garage": "donky FM bass, skippy 2-step, bubbly synths",
+        "liquid_dnb": "rolling 174 bpm breaks, lush pads, deep Reese bass",
+        "melodic_techno": "hypnotic arps, cavernous atmosphere, four-on-the-floor",
+        "deep_house": "warm organ stabs, soulful sub, smooth 120 bpm groove",
+        "afro_house": "organic polyrhythms, warm marimba, hypnotic club pulse",
+        "breakbeat": "chopped funk breaks, gritty acid leads, big-beat bass",
+        "vaporwave": "slowed 80s synth funk, VHS reverb haze, mall-soft glow",
+        "chillhop": "bouncy jazzy beats, crisp snares, uplifting warm keys",
+        "bossa_nova": "nylon acoustic guitar, brushed rhythm, sunny jazz chords",
+        "trip_hop": "cinematic Bristol breaks, smoky vinyl strings, moody bass",
+        "acoustic_folk": "fingerpicked guitar, warm wood resonance, gentle organic air",
+        "downtempo": "blissful sunset synths, mid-tempo pocket, dub echoes",
+        "dark_ambient": "cavernous drones, sub-zero textures, vast brooding stillness",
+        "neurofunk": "snarling modulated reese, surgical 175 bpm breaks, dark tech",
+        "riddim": "squelchy robotic quarter-note chops, heavy neck-snap halftime",
+        "jungle": "chopped Amen breaks, deep 808 subs, dub sirens & ragga chords",
+        "phonk": "808 cowbells, distorted Memphis tape grit, dark bass",
+        "tech_house": "tight club kick, rolling sub groove, minimal vocal-chop feel",
+        "psytrance": "galloping 16th-note KBBB bass, squelchy FM zaps, hypnotic drive",
     }
     assert {
         value: option.description for value, option in ENERGY_OPTIONS.items()
     } == {
+        EnergyLevel.AMBIENT: "ultra-slow and weightless, floating below the preset's floor",
         EnergyLevel.LOW: "slow and spacious, resting at the soft end of the preset's tempo range",
+        EnergyLevel.CHILL: "gentle cushioned pace, softer than steady without losing groove",
         EnergyLevel.STEADY: "the preset's natural tempo, balanced for ordinary focus work",
         EnergyLevel.HIGH: "livelier end of the preset's tempo range, still non-distracting",
+        EnergyLevel.PEAK: "maximum forward drive, pushing past the top of the tempo range",
     }
     assert {
         value: option.description for value, option in STYLE_OPTIONS.items()
@@ -106,6 +172,16 @@ def test_catalog_descriptions_are_exact():
         "neon, retro": "bright 80s sheen, nostalgic glow",
         "club, sub_bass": "punchy club mix, deep sub headroom",
         "acid, glitch": "squelchy filter sweeps, glitchy percussion",
+        "dub, reverb": "deep spring-reverb echoes, spacious dub delay",
+        "liquid, atmospheric": "lush rolling pads, liquid drum-and-bass sheen",
+        "analog, warmth": "saturated hardware synths, round vintage low-end",
+        "dark, warehouse": "cavernous concrete reverb, brooding industrial pulse",
+        "tropical, percussion": "sun-drenched shakers, organic polyrhythmic sway",
+        "cinematic, lush": "widescreen strings, sweeping atmospheric swells",
+        "soundsystem, heavy": "chest-rattling sub weight, raw warehouse pressure",
+        "rave, euphoric": "bright trance stabs, soaring festival energy",
+        "organic, acoustic": "close-mic wood resonance, natural room breath",
+        "hazy, ethereal": "washed shoegaze blur, shimmering soft tails",
     }
 
 
@@ -129,6 +205,35 @@ def test_focus_constraints_and_arrangements_are_exact():
         "wind_down": (
             ["low density", "minimal percussion", "soft transitions", "no abrupt changes"],
             ["settle", "unwind", "cooldown"],
+        ),
+        "creative_flow": (
+            ["expressive harmony", "gradual evolution", "no abrupt changes"],
+            ["warmup", "creative", "cooldown"],
+        ),
+        "study": (
+            [
+                "clean harmonic structure",
+                "stable tempo",
+                "minimal distraction",
+                "no abrupt changes",
+            ],
+            ["warmup", "steady_work", "cooldown"],
+        ),
+        "sprint": (
+            ["tight rhythmic drive", "consistent forward pulse", "no abrupt changes"],
+            ["warmup", "momentum", "drive"],
+        ),
+        "late_night": (
+            ["warm low-end", "muted highs", "soft transitions", "no abrupt changes"],
+            ["settle", "nocturnal", "cooldown"],
+        ),
+        "meditation": (
+            ["minimal percussion", "spacious pacing", "long harmonic decay", "no abrupt changes"],
+            ["settle", "stillness", "cooldown"],
+        ),
+        "workout": (
+            ["driving rhythmic groove", "punchy transients", "sustained momentum"],
+            ["warmup", "drive", "peak"],
         ),
     }
 
@@ -616,7 +721,23 @@ def test_preset_variant_pools_are_exact():
 
 
 def test_club_presets_mark_style_family_and_distinct_variants():
-    club_presets = {"experimental_bass", "deep_dubstep", "bass_house", "uk_garage"}
+    club_presets = {
+        "experimental_bass",
+        "deep_dubstep",
+        "bass_house",
+        "uk_garage",
+        "liquid_dnb",
+        "melodic_techno",
+        "deep_house",
+        "afro_house",
+        "breakbeat",
+        "neurofunk",
+        "riddim",
+        "jungle",
+        "phonk",
+        "tech_house",
+        "psytrance",
+    }
     for value, option in PRESET_OPTIONS.items():
         if value in club_presets:
             assert option.style_family == "club"
@@ -639,6 +760,24 @@ def test_every_music_preset_carries_a_tempo_range():
         "deep_dubstep": (138, 144),
         "bass_house": (124, 130),
         "uk_garage": (130, 136),
+        "liquid_dnb": (170, 176),
+        "melodic_techno": (122, 128),
+        "deep_house": (118, 124),
+        "afro_house": (118, 124),
+        "breakbeat": (126, 136),
+        "vaporwave": (68, 92),
+        "chillhop": (78, 94),
+        "bossa_nova": (95, 118),
+        "trip_hop": (72, 92),
+        "acoustic_folk": (72, 98),
+        "downtempo": (75, 98),
+        "dark_ambient": (55, 72),
+        "neurofunk": (172, 178),
+        "riddim": (140, 146),
+        "jungle": (160, 172),
+        "phonk": (120, 138),
+        "tech_house": (124, 130),
+        "psytrance": (136, 144),
     }
     assert {
         value: option.tempo_range for value, option in PRESET_OPTIONS.items()
@@ -660,6 +799,24 @@ def test_every_music_preset_names_its_genre_for_the_caption():
         "deep_dubstep": "dubstep, grime",
         "bass_house": "bass house, tech house",
         "uk_garage": "uk garage, 2-step garage",
+        "liquid_dnb": "liquid drum and bass, atmospheric dnb",
+        "melodic_techno": "melodic techno, progressive techno",
+        "deep_house": "deep house, soulful house",
+        "afro_house": "afro house, organic house",
+        "breakbeat": "breakbeat, nu skool breaks",
+        "vaporwave": "vaporwave, slushwave",
+        "chillhop": "chillhop, instrumental hip hop",
+        "bossa_nova": "bossa nova, brazilian jazz",
+        "trip_hop": "trip hop, downtempo breaks",
+        "acoustic_folk": "acoustic folk, fingerstyle guitar",
+        "downtempo": "downtempo, chillout electronica",
+        "dark_ambient": "dark ambient, cinematic drone",
+        "neurofunk": "neurofunk, drum and bass",
+        "riddim": "riddim dubstep, heavy dubstep",
+        "jungle": "jungle, ragga jungle, breakbeat hardcore",
+        "phonk": "drift phonk, memphis phonk",
+        "tech_house": "tech house, minimal tech house",
+        "psytrance": "psytrance, progressive psytrance",
     }
     assert {
         value: option.genre_tags for value, option in PRESET_OPTIONS.items()
@@ -692,6 +849,23 @@ def test_vibe_options_expose_exact_values_and_descriptions():
         "donky": "rubbery hollow UKG FM donk bass, skippy 2-step",
         "rolling": "relentless 16th-note galloping club bassline",
         "acidic": "twisting high-resonance 303 acid filter squelches",
+        "hypnotic": "trance-inducing cyclical motif, steady locked focus",
+        "ethereal": "celestial shimmering pads, weightless airy tails",
+        "euphoric": "soaring radiant chord lifts, bright festival glow",
+        "lush": "velvety thick layered harmonies, warm stereo bloom",
+        "spooky": "eerie nocturnal shadows, haunting minor detuned haze",
+        "dusty": "aged vinyl warmth, crunchy crate-dug tape grit",
+        "hazy": "soft blurred horizon, nostalgic sun-faded wash",
+        "misty": "cool morning fog, delicate damp reverbed keys",
+        "tranquil": "still glassy calm, unhurried breath-paced peace",
+        "gritty": "analog tape-driven overdrive bass, raw snare crunch",
+        "crunchy": "bitcrushed crispy harmonics, snappy saturated drums",
+        "crispy": "razor-sharp crisp tops, clinical sub transient snap",
+        "tribal": "polyrhythmic bongos and hand drums, rolling sub groove",
+        "gnarly": "snarling metallic neuro bass, tearing wavetable growls",
+        "filthy": "nasty heavy distorted dubstep growls, neck-snap pocket",
+        "chunky": "thick chunky sidechained house bass, weighty stabs",
+        "murky": "submerged underwater dub bass, cavernous spring reverb",
     }
 
 
@@ -719,6 +893,23 @@ def test_vibe_value_enum_matches_vibe_options():
         "donky",
         "rolling",
         "acidic",
+        "hypnotic",
+        "ethereal",
+        "euphoric",
+        "lush",
+        "spooky",
+        "dusty",
+        "hazy",
+        "misty",
+        "tranquil",
+        "gritty",
+        "crunchy",
+        "crispy",
+        "tribal",
+        "gnarly",
+        "filthy",
+        "chunky",
+        "murky",
     }
     assert set(VIBE_OPTIONS) == set(VibeValue)
     for value, option in VIBE_OPTIONS.items():
@@ -864,6 +1055,24 @@ def test_preset_default_textures_are_exact():
         "deep_dubstep": TextureValue.CLEAN,
         "bass_house": TextureValue.CLEAN,
         "uk_garage": TextureValue.CLEAN,
+        "liquid_dnb": TextureValue.CLEAN,
+        "melodic_techno": TextureValue.CLEAN,
+        "deep_house": TextureValue.WARM_ANALOG,
+        "afro_house": TextureValue.ROOM_AIR,
+        "breakbeat": TextureValue.TAPE_SATURATION,
+        "vaporwave": TextureValue.CASSETTE,
+        "chillhop": TextureValue.VINYL_CRACKLE,
+        "bossa_nova": TextureValue.ROOM_AIR,
+        "trip_hop": TextureValue.VINYL_CRACKLE,
+        "acoustic_folk": TextureValue.ROOM_AIR,
+        "downtempo": TextureValue.WARM_ANALOG,
+        "dark_ambient": TextureValue.TAPE_SATURATION,
+        "neurofunk": TextureValue.CLEAN,
+        "riddim": TextureValue.CLEAN,
+        "jungle": TextureValue.TAPE_SATURATION,
+        "phonk": TextureValue.CASSETTE,
+        "tech_house": TextureValue.CLEAN,
+        "psytrance": TextureValue.CLEAN,
     }
 
 

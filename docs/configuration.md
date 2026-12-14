@@ -1,26 +1,12 @@
 # Configuration
 
-`lofi-focus-tui` loads configuration from `config.toml` in the current directory, then from `~/.config/lofi-focus-tui/config.toml`. Missing files use defaults.
+`lofi-focus-tui` loads settings from `config.toml` in the current working directory first, then from `~/.config/lofi-focus-tui/config.toml`. Missing files fall back to built-in defaults.
 
-The application default is `ace-step-http` using `http://127.0.0.1:8001`. The committed
-`config.example.toml` shows every section with the application defaults; copy it to
-`config.toml` and edit the values for your machine. Port `8001` is used only by the
-separate ACE-Step HTTP service. For an offline run, use
-`LOFI_BACKEND=mock lofi`.
+The default backend is `ace-step-http` pointing at `http://127.0.0.1:8001`. Copy `config.example.toml` to `config.toml` and edit it for your machine (`config.toml` is git-ignored). For an offline run without ACE-Step, set `LOFI_BACKEND=mock`.
 
-focus and music preset are separate API fields.
-API requests carry separate focus and music preset fields: `focus` and `preset`.
-omitted focus and null focus follow the same normalization path.
-legacy focus-valued presets map to matching focus plus classic_lofi.
-This migration applies only when focus is omitted or null.
-valid music preset values default the separate focus field to deep_work.
-This defaulting applies only when focus is omitted or null.
-An explicit valid focus is preserved with a valid music preset.
-An explicit non-null focus plus a legacy focus-valued preset is rejected.
-no TOML keys change.
+At the API and session layer, `focus` and `preset` are separate fields, and no TOML keys changed when they were split. When `focus` is omitted or `null`, an older focus-named preset migrates to the matching `focus` plus `classic_lofi`, while any valid music preset defaults `focus` to `deep_work`. Passing both a non-null `focus` and a legacy focus-valued preset is rejected as invalid.
 
-The app and its generation backend run in one process. The app does not listen on a Lofi
-HTTP port.
+The Python Textual app (`lofi`) runs the UI and generation backend in a single process without opening a port. When using the Rust Ratatui UI (`lofi-ui`), the backend runs in `lofi-serve` on localhost HTTP (default port `8791`).
 
 ## Generation
 
@@ -37,26 +23,14 @@ chunk_seconds = 600
 checkpoint_path = ""
 ```
 
-`ace-step-http` is the default backend and connects to the separate ACE-Step HTTP service
-at `http://127.0.0.1:8001`.
-
 Backends:
 
-- `mock`: deterministic local test generator for explicit development fallback.
-- `ace-step`: embedded ACE-Step Python pipeline.
-- `ace-step-http`: local or remote ACE-Step HTTP server.
-- `runpod`: RunPod-style remote adapter over a configured ACE-Step HTTP endpoint.
+- `ace-step-http`: local or remote ACE-Step-1.5 HTTP server (default).
+- `ace-step`: embedded ACE-Step Python pipeline in the same process.
+- `runpod`: RunPod-style remote adapter over an HTTP ACE-Step endpoint.
+- `mock`: deterministic local tone generator for testing without a GPU model.
 
-`chunk_seconds` is the maximum chunk size and defaults to 600 seconds (10 minutes). The
-session policy uses one 300-second chunk for a 5-minute request and chunks up to 600 seconds
-for longer requests; the final chunk can be shorter. Set a lower value between 10 and 600
-seconds to cap chunk size for a constrained machine.
-
-Each generated chunk is checked for loudness, clipping, silence, boundary clicks, and
-spectral changes. Ordinary warnings become continuation notes for the following chunk.
-Severe boundaries retry once with corrective prompt constraints. Accepted chunks are joined
-with the existing fixed crossfade.
-`batch_size` is passed to ACE-Step backends.
+`chunk_seconds` sets the maximum chunk length from 10 to 600 seconds (default 600, or 10 minutes). A 5-minute request uses one 300-second chunk, and longer sessions split into chunks up to `chunk_seconds` with a shorter final remainder. Every chunk is checked for loudness, clipping, silence, boundary clicks, and spectral shifts. Minor warnings produce continuation hints for the next chunk, severe boundary issues retry once, and accepted chunks join with a crossfade. `batch_size` passes through to the ACE-Step backend.
 
 ## Playback
 
@@ -66,13 +40,38 @@ volume = 0.8
 fade_seconds = 1.5
 ```
 
-Playback uses `sounddevice` when installed and falls back to a null player in unsupported environments.
-`fade_seconds` applies a fade to playback audio without changing the saved WAV.
+Audio output uses `sounddevice` when available and falls back to a null player in headless environments. `fade_seconds` applies playback fades in memory without modifying the saved WAV on disk.
+
+## Studio mastering
+
+```toml
+[mastering]
+enabled = true
+profile = "auto"
+backend = "auto"
+target_lufs = -14.0
+true_peak_db = -1.0
+```
+
+When enabled, finished tracks pass through EQ, mid/side bass mono centering, gentle bus compression, tape warmth saturation, and true-peak limiting before playback and export. Valid `profile` values are `auto` (selects `lofi_vinyl`, `warm_tape`, `punchy`, or `clean` from the preset and texture), `studio`, `warm_tape`, `lofi_vinyl`, `punchy`, `clean`, and `off`.
+
+Setting `backend = "auto"` uses optional `pedalboard` (C++/JUCE DSP) when installed and falls back to the pure-NumPy IIR/compressor chain when absent.
+
+## Quality loop
+
+```toml
+[quality]
+backend = "none"
+excerpt_seconds = 60.0
+auto_refine = true
+max_refinement_attempts = 2
+```
+
+Envelope checks (`dip_ratio` and `sustained_fraction`) always run locally on generated audio. Setting `backend = "audiobox"` adds AudioBox Aesthetics ratings (PQ, CE, CU, PC) over the first `excerpt_seconds` when `audiobox_aesthetics` is installed in the environment, and missing packages fall back to envelope-only reports. When `auto_refine` is true, takes that miss the quality floor retry up to `max_refinement_attempts` total takes before playback, keeping the highest-scoring render.
 
 ## ACE-Step-1.5 HTTP
 
-Start the separate ACE-Step HTTP service before running `lofi`. Its port `8001` belongs to
-that service, not to the Lofi app.
+Start the external ACE-Step-1.5 API service before running `lofi` or `lofi-serve` in `ace-step-http` mode.
 
 ```toml
 [ace_step_http]
@@ -81,10 +80,7 @@ api_key = ""
 timeout_seconds = 1800.0
 ```
 
-The HTTP adapter targets the ACE-Step-1.5 REST API shape: submit `/release_task`,
-poll `/query_result` with `task_id_list`, and download the returned `/v1/audio?path=...`
-WAV URL.
-`timeout_seconds` is the total remote task deadline as well as the HTTP client timeout.
+The adapter submits tasks to `/release_task`, polls `/query_result` with `task_id_list`, and downloads the generated WAV from `/v1/audio?path=...`. `timeout_seconds` governs both individual HTTP calls and the overall task deadline.
 
 ## RunPod
 
@@ -97,9 +93,12 @@ volume_id = ""
 auto_destroy = true
 ```
 
-RunPod support is optional and dependency-light. The current adapter selects a remote ACE-Step endpoint from config; pod lifecycle automation is an extension point.
+RunPod support targets a remote ACE-Step HTTP endpoint configured in `[ace_step_http]` and `[runpod]`. Automated pod provisioning is an extension point.
 
-## Environment Overrides
+## Environment overrides
 
 - `LOFI_BACKEND`: overrides `generation.backend`.
 - `ACESTEP_CHECKPOINT_PATH`: overrides `generation.checkpoint_path`.
+- `LOFI_SERVE_PORT`: default port used by `lofi-ui` when `--url` is omitted (default `8791`).
+- `LOFI_UI_URL`: full daemon URL for `lofi-ui` (for example `http://127.0.0.1:8793`).
+- `LOFI_SERVE_CMD`: executable path `lofi-ui` invokes when auto-spawning `lofi-serve`.

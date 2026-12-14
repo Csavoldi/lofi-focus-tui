@@ -2002,12 +2002,16 @@ class SessionManager:
     def _playback_mode(self) -> str:
         return str(getattr(self.playback, "mode", "custom"))
 
-    def _playback_status_fields(self) -> dict[str, float | bool]:
+    def _playback_status_fields(self) -> dict[str, object]:
+        sample_rate = getattr(self.playback, "sample_rate", None)
+        channels = getattr(self.playback, "channels", None)
         return {
             "volume": float(getattr(self.playback, "volume", 0.8)),
             "position_seconds": float(getattr(self.playback, "position_seconds", 0.0)),
             "duration_seconds": float(getattr(self.playback, "duration_seconds", 0.0)),
             "loop": bool(getattr(self.playback, "loop", False)),
+            "sample_rate": int(sample_rate) if sample_rate is not None else None,
+            "channels": int(channels) if channels is not None else None,
         }
 
     @staticmethod

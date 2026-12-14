@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -18,6 +19,7 @@ from lofi_focus_tui.backend.session_manager import SessionManager
 from lofi_focus_tui.generation.mock import MockModelAdapter
 from lofi_focus_tui.history import HistoryStore
 from lofi_focus_tui.serve import create_server
+from lofi_focus_tui.ui_state import VIZ_MODES, UiStateStore
 
 
 @pytest.fixture()
@@ -29,7 +31,11 @@ def daemon(tmp_path):
         output_manager=OutputManager(tmp_path / "outputs"),
         history_store=HistoryStore(tmp_path / "history.jsonl"),
     )
-    server = create_server(manager, port=0)
+    # Inject a tmp-rooted UI state store so /ui/viz never touches the real
+    # cache directory during tests.
+    server = create_server(
+        manager, port=0, ui_state=UiStateStore(tmp_path / "ui_state.json")
+    )
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
@@ -89,6 +95,30 @@ def test_health_and_idle_status(daemon):
     status = get(base, "/status")["status"]
     assert status["state"] == "idle"
     assert status["backend"] == "mock"
+    # Nothing loaded: the playback format fields stay absent/None.
+    assert status["sample_rate"] is None
+    assert status["channels"] is None
+
+
+def test_status_reports_playback_format(daemon):
+    base, _ = daemon
+    post(base, "/session/start", start_payload())
+    playing = wait_state(base, {"playing"})
+    # MockModelAdapter generates 44.1 kHz mono; the backend stereo-izes it.
+    assert playing["sample_rate"] == 44100
+    assert playing["channels"] == 2
+
+    # A paused session still has audio loaded: the format fields persist.
+    paused = post(base, "/session/pause")["status"]
+    assert paused["state"] == "paused"
+    assert paused["sample_rate"] == 44100
+    assert paused["channels"] == 2
+    post(base, "/session/resume")
+
+    post(base, "/session/stop")
+    stopped = wait_state(base, {"idle"})
+    assert stopped["sample_rate"] is None
+    assert stopped["channels"] is None
 
 
 def test_options_catalog_matches_python_sources(daemon):
@@ -99,20 +129,43 @@ def test_options_catalog_matches_python_sources(daemon):
         "reading",
         "coding",
         "wind_down",
+        "creative_flow",
+        "study",
+        "sprint",
+        "late_night",
+        "meditation",
+        "workout",
     ]
-    assert len(options["preset"]) == 13
+    assert len(options["preset"]) == 31
     assert all(item["genre_tags"] and item["tempo_range"] for item in options["preset"])
     preset_values = {item["value"] for item in options["preset"]}
-    assert {"experimental_bass", "deep_dubstep", "bass_house", "uk_garage"} <= preset_values
-    assert [item["value"] for item in options["energy"]] == ["low", "steady", "high"]
-    assert len(options["style"]) == 8
+    assert {
+        "experimental_bass",
+        "deep_dubstep",
+        "bass_house",
+        "uk_garage",
+        "liquid_dnb",
+        "chillhop",
+        "neurofunk",
+        "psytrance",
+    } <= preset_values
+    assert [item["value"] for item in options["energy"]] == [
+        "ambient",
+        "low",
+        "chill",
+        "steady",
+        "high",
+        "peak",
+    ]
+    assert len(options["style"]) == 18
     assert options["durations"] == [5, 25, 30, 45, 60, 90]
     assert len(options["themes"]) == 10
     vibe_values = [item["value"] for item in options["vibe"]]
     assert vibe_values[0] == "auto"
-    assert len(vibe_values) == 22
+    assert len(vibe_values) == 39
     assert "rainy_melancholy" in vibe_values
     assert {"glorpy", "froggy", "donky", "bouncy"} <= set(vibe_values)
+    assert {"hypnotic", "euphoric", "gnarly", "filthy"} <= set(vibe_values)
     master_values = [item["value"] for item in options["master"]]
     assert master_values == [
         "auto",
@@ -168,6 +221,11 @@ def test_meter_endpoint_idle_and_playing(daemon):
     assert idle["meter"]["active"] is False
     assert idle["meter"]["bands"] == []
     assert idle["meter"]["wave"] == []
+    # Stereo contract fields ride along even when inactive.
+    assert idle["meter"]["wave_r"] == []
+    assert idle["meter"]["corr"] == 1.0
+    assert idle["meter"]["rms_l"] == 0.0
+    assert idle["meter"]["peak_r"] == 0.0
 
     post(base, "/session/start", start_payload())
     wait_state(base, {"playing"})
@@ -176,7 +234,81 @@ def test_meter_endpoint_idle_and_playing(daemon):
     assert live["meter"]["active"] is True
     assert len(live["meter"]["bands"]) == 24
     assert len(live["meter"]["wave"]) == 48
+    # Legacy keys preserved, stereo fields added.
+    assert set(live["meter"]) >= {
+        "active",
+        "bands",
+        "wave",
+        "rms",
+        "peak",
+        "wave_r",
+        "rms_l",
+        "rms_r",
+        "peak_l",
+        "peak_r",
+        "corr",
+    }
+    assert len(live["meter"]["wave_r"]) == 48
+    assert -1.0 <= live["meter"]["corr"] <= 1.0
     post(base, "/session/stop")
+
+    # Stopping unloads playback: the meter falls back to inactive defaults.
+    stopped = get(base, "/meter?bands=24&wave=48")["meter"]
+    assert stopped["active"] is False
+    assert stopped["bands"] == []
+    assert stopped["wave"] == []
+    assert stopped["wave_r"] == []
+    assert stopped["corr"] == 1.0
+    assert stopped["rms_l"] == 0.0
+    assert stopped["rms_r"] == 0.0
+    assert stopped["peak_l"] == 0.0
+    assert stopped["peak_r"] == 0.0
+
+
+def test_options_reports_viz_mode(daemon):
+    base, _ = daemon
+    assert get(base, "/options")["options"]["viz_mode"] == "spectrum"
+
+
+def test_ui_viz_persists_mode(daemon, tmp_path):
+    base, _ = daemon
+    result = post(base, "/ui/viz", {"viz_mode": "mirror"})
+    assert result["ok"] is True
+    assert result["viz_mode"] == "mirror"
+    assert get(base, "/options")["options"]["viz_mode"] == "mirror"
+    persisted = json.loads((tmp_path / "ui_state.json").read_text(encoding="utf-8"))
+    assert persisted["viz_mode"] == "mirror"
+    # Case and surrounding whitespace are normalized.
+    assert post(base, "/ui/viz", {"viz_mode": " SCOPE "})["viz_mode"] == "scope"
+    assert get(base, "/options")["options"]["viz_mode"] == "scope"
+
+
+@pytest.mark.parametrize("mode", VIZ_MODES)
+def test_ui_viz_accepts_every_mode_and_persists(daemon, tmp_path, mode):
+    base, _ = daemon
+    result = post(base, "/ui/viz", {"viz_mode": mode})
+    assert result["ok"] is True
+    assert result["viz_mode"] == mode
+    # /options reflects the mode from the persisted store.
+    assert get(base, "/options")["options"]["viz_mode"] == mode
+    # A brand-new store reading the same file survives the update.
+    assert UiStateStore(tmp_path / "ui_state.json").load().viz_mode == mode
+
+
+def test_ui_viz_rejects_invalid_mode(daemon):
+    base, _ = daemon
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/ui/viz", {"viz_mode": "karaoke"})
+    assert excinfo.value.code == 400
+    body = json.loads(excinfo.value.read())
+    assert body["ok"] is False
+    assert "viz_mode" in body["error"]
+
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        post(base, "/ui/viz", {})
+    assert excinfo.value.code == 400
+    # The rejected request left the persisted mode untouched.
+    assert get(base, "/options")["options"]["viz_mode"] == "spectrum"
 
 
 def test_start_accepts_vibe_and_invalid_vibe_rejected(daemon):
@@ -392,3 +524,41 @@ def test_extend_endpoint_validates_and_extends_saved_clip(tmp_path):
             return
         time.sleep(0.1)
     pytest.fail("server did not shut down")
+
+
+def test_post_empty_json_keeps_http11_connection_clean(tmp_path: Path):
+    manager = SessionManager(
+        model=MockModelAdapter(),
+        render_seconds_limit=3,
+        playback=PlaybackManager(player=NullPlayer()),
+        output_manager=OutputManager(tmp_path / "outputs"),
+        history_store=HistoryStore(tmp_path / "history.jsonl"),
+    )
+    server = create_server(manager, port=0)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    host, port = server.server_address[:2]
+    conn = http.client.HTTPConnection(str(host), int(port), timeout=5)
+    try:
+        conn.request(
+            "POST",
+            "/session/stop",
+            body=b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": "2"},
+        )
+        resp1 = conn.getresponse()
+        assert resp1.status == 200
+        resp1.read()
+        # Reuse the SAME keep-alive connection; an undrained body would desync it.
+        conn.request("GET", "/status")
+        resp2 = conn.getresponse()
+        assert resp2.status == 200
+        assert json.loads(resp2.read())["ok"] is True
+    finally:
+        conn.close()
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        manager.shutdown()

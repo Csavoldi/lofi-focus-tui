@@ -89,8 +89,15 @@ class MasteringConfig(BaseModel):
     true_peak_db: float = Field(default=-1.0, ge=-6.0, le=-0.1)
 
 
+class UIConfig(BaseModel):
+    """Terminal UI preferences (the ``[ui]`` TOML section)."""
+
+    show_nsfw: bool = False
+
+
 class AppConfig(BaseModel):
     theme: str = "city_pop"
+    ui: UIConfig = Field(default_factory=UIConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
     playback: PlaybackConfig = Field(default_factory=PlaybackConfig)
     ace_step_http: AceStepHttpConfig = Field(default_factory=AceStepHttpConfig)

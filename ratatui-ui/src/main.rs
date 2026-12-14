@@ -210,9 +210,13 @@ fn meter_loop(
     tx: Sender<AudioMeter>,
     stop: Arc<AtomicBool>,
     is_playing: Arc<AtomicBool>,
+    viz_active: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        if is_playing.load(Ordering::Relaxed) {
+        // Poll /meter only while playback is live AND the visualizer is on:
+        // with VizMode::Off there is nothing to draw, so the daemon is left
+        // alone and this loop just idles at 200 ms.
+        if is_playing.load(Ordering::Relaxed) && viz_active.load(Ordering::Relaxed) {
             if let Ok(meter) = api.meter(32, 64) {
                 if tx.send(meter).is_err() {
                     break;
@@ -256,6 +260,12 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
             Command::Resume => run_status(api.resume()),
             Command::Stop => run_status(api.stop()),
             Command::Restart => run_status(api.restart()),
+            Command::SetVizMode(mode) => match api.set_viz_mode(&mode) {
+                // Ok(false): the daemon predates POST /ui/viz — keep the
+                // local choice and stay quiet; that is not a failure.
+                Ok(_) => InMsg::Idle,
+                Err(err) => InMsg::Toast(format!("viz mode save failed: {err}"), ToastKind::Err),
+            },
             Command::ToggleLoop => run_status(api.toggle_loop()),
             Command::Ping => run_status(api.status()),
             Command::Volume(delta) => run_status(api.volume(delta)),
@@ -316,6 +326,41 @@ fn worker_loop(api: Api, rx: mpsc::Receiver<Command>, tx: Sender<InMsg>) {
                 Ok(records) => InMsg::Records(records),
                 Err(err) => InMsg::Toast(format!("history refresh failed: {err}"), ToastKind::Err),
             },
+            Command::RefreshSkins => match api.skins() {
+                Ok((skins, active)) => InMsg::Skins(skins, active),
+                Err(err) => InMsg::Toast(format!("skin list failed: {err}"), ToastKind::Err),
+            },
+            Command::SelectSkin(skin_id) => match api.select_skin(&skin_id) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin select failed: {err}"), ToastKind::Err),
+            },
+            Command::ImportSkin(path) => match api.import_skin(&path) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin import failed: {err}"), ToastKind::Err),
+            },
+            Command::MuseumSearch(query) => match api.museum_search(&query, 20) {
+                Ok(hits) => InMsg::SkinsSearched(query, hits),
+                Err(err) => InMsg::Toast(format!("museum search failed: {err}"), ToastKind::Err),
+            },
+            Command::MuseumInstall(md5) => match api.museum_install(&md5) {
+                Ok(skin) => {
+                    if let Ok((skins, active)) = api.skins() {
+                        let _ = tx.send(InMsg::Skins(skins, active));
+                    }
+                    InMsg::SkinApplied(skin)
+                }
+                Err(err) => InMsg::Toast(format!("skin install failed: {err}"), ToastKind::Err),
+            },
         };
         let _ = tx.send(message);
         let _ = tx.send(InMsg::Idle);
@@ -334,19 +379,23 @@ fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let is_playing = Arc::new(AtomicBool::new(false));
 
+    let mut app = App::new(options);
+    app.init_selection();
     let status_api = api.clone();
     let status_stop = Arc::clone(&stop);
     thread::spawn(move || status_loop(status_api, status_tx, status_stop));
     let meter_api = api.clone();
     let meter_stop = Arc::clone(&stop);
     let meter_playing = Arc::clone(&is_playing);
-    thread::spawn(move || meter_loop(meter_api, meter_tx, meter_stop, meter_playing));
+    let viz_active = Arc::new(AtomicBool::new(app.viz_meter_active()));
+    let meter_viz = Arc::clone(&viz_active);
+    thread::spawn(move || {
+        meter_loop(meter_api, meter_tx, meter_stop, meter_playing, meter_viz)
+    });
     let worker_api = api.clone();
     thread::spawn(move || worker_loop(worker_api, cmd_rx, out_tx));
-
-    let mut app = App::new(options);
-    app.init_selection();
     let _ = cmd_tx.send(Command::RefreshHistory);
+    let _ = cmd_tx.send(Command::RefreshSkins);
 
     loop {
         while let Ok(message) = status_rx.try_recv() {
@@ -389,6 +438,9 @@ fn run(
                 }
                 InMsg::Status(Err(err)) => app.status_err(err),
                 InMsg::Records(records) => app.records = records,
+                InMsg::Skins(skins, active) => app.apply_skins(skins, active),
+                InMsg::SkinsSearched(query, hits) => app.apply_skin_search(query, hits),
+                InMsg::SkinApplied(skin) => app.apply_skin(&skin, true),
                 InMsg::Toast(msg, kind) => app.toast(msg, kind),
                 InMsg::RerunApplied(request) => app.apply_rerun_request(&request),
                 InMsg::FavoriteToggled(favorite) => app.toast(
@@ -414,6 +466,9 @@ fn run(
                 _ => {}
             }
         }
+        // Keep the meter-poll gate in sync whenever the viz mode may have
+        // changed ('w', clicks on the visualizer or its keybar pill).
+        viz_active.store(app.viz_meter_active(), Ordering::Relaxed);
         terminal.draw(|frame| ui::render(frame, &mut app))?;
         if app.should_quit {
             break;

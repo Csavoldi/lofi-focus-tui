@@ -318,3 +318,23 @@ def test_pyproject_keeps_httpx_runtime_dependency():
         dependency.startswith("httpx")
         for dependency in pyproject["project"]["dependencies"]
     )
+
+
+def test_ui_config_defaults_hide_nsfw(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        config_module, "DEFAULT_CONFIG_PATHS", [tmp_path / "config.toml"]
+    )
+
+    config = load_config()
+
+    assert config.ui.show_nsfw is False
+
+
+def test_ui_config_reads_show_nsfw_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[ui]\nshow_nsfw = true\n", encoding="utf-8")
+
+    config = load_config(path)
+
+    assert config.ui.show_nsfw is True

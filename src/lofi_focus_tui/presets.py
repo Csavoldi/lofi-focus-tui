@@ -7,11 +7,18 @@ from lofi_focus_tui.options import FOCUS_OPTIONS, PRESET_OPTIONS
 
 def _tempo_range(base: tuple[int, int], energy: EnergyLevel) -> tuple[int, int]:
     low, high = base
-    half = (high - low) // 2
+    span = high - low
+    half = span // 2
+    if energy == EnergyLevel.AMBIENT:
+        return (max(45, low - 8), low + max(2, span // 4))
     if energy == EnergyLevel.LOW:
         return (low, low + half)
+    if energy == EnergyLevel.CHILL:
+        return (low + span // 5, low + (span * 3) // 5)
     if energy == EnergyLevel.HIGH:
         return (low + half, high)
+    if energy == EnergyLevel.PEAK:
+        return (low + (span * 3) // 4, high + 6)
     return base
 
 

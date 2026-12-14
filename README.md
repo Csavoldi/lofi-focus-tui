@@ -1,23 +1,18 @@
 # Lofi Focus TUI
 
-Session-first terminal UI for AI-generated focus music.
+Session-first terminal UI for AI-generated focus and electronic music.
 
 ![TUI playing a generated focus session](docs/tui-preview.png)
 
-The app owns prompt planning, ACE-Step integration, device selection, continuity checks,
-playback state, and cache in one process. The normal backend is ACE-Step over HTTP; mock
-mode is an explicit development fallback.
+Lofi Focus TUI plans instrumental prompts, talks to ACE-Step over HTTP (with mock and embedded Python backends also available), manages seamless long-session chunking, runs studio mastering and audio quality checks, and plays audio with real-time visualization. You can run either the Rust Ratatui interface (`lofi-ui` over `lofi-serve`, which adds the 5-mode visualizer, Winamp `.wsz` skins, mouse navigation, background queuing, and clip extension) or the single-process Python Textual TUI (`lofi`).
 
 ## Install and run
 
-The normal setup uses the ACE-Step-1.5 service already running remotely at
-`192.168.1.100:8001`. The Lofi app runs locally as a single process; do not start
-ACE-Step on the Lofi machine.
+The standard setup connects to an ACE-Step-1.5 HTTP server on your machine or LAN (default `127.0.0.1:8001`, or whichever host and port you set in `config.toml`). Do not expose the ACE-Step API directly to the public internet.
 
-You need Python 3.10+, Git, and [`uv`](https://docs.astral.sh/uv/) if you also manage the
-ACE-Step service.
+You need Python 3.10+, Git, and Cargo / Rust if you want to build the `lofi-ui` terminal frontend. [`uv`](https://docs.astral.sh/uv/) is optional if you manage the ACE-Step service on the same host.
 
-### 1. Install Lofi Focus TUI
+### 1. Install the Python package and backend
 
 ```bash
 cd ~/Documents
@@ -28,9 +23,9 @@ source .venv/bin/activate
 python -m pip install -e ".[playback]"
 ```
 
-If you already have the repository, just change into it and activate `.venv`.
+If you already cloned the repository, change into it and activate `.venv`.
 
-### 2. Configure the remote ACE-Step service
+### 2. Configure the ACE-Step service
 
 Create a local, git-ignored configuration file:
 
@@ -40,7 +35,7 @@ source .venv/bin/activate
 cp config.example.toml config.toml
 ```
 
-Make sure `config.toml` contains the following settings:
+Point `[ace_step_http]` at your ACE-Step-1.5 server in `config.toml`:
 
 ```toml
 [generation]
@@ -56,152 +51,116 @@ api_key = ""
 timeout_seconds = 1800.0
 ```
 
-If your ACE-Step service is on a different machine, replace `192.168.1.100` with its
-LAN address. Keep port `8001` reachable from the machine running Lofi, and do not expose
-the ACE-Step API directly to the public internet.
-
-Check the remote service before launching the app:
+Check that the service responds before launching the app:
 
 ```bash
 curl http://192.168.1.100:8001/health
 curl http://192.168.1.100:8001/v1/models
 ```
 
-### 3. Start the app
+### 3. Build and start the UI
+
+The Rust Ratatui client (`lofi-ui`) talks to the local `lofi-serve` control daemon over HTTP and auto-spawns `lofi-serve` when needed:
 
 ```bash
-cd ~/Documents/lofi-focus-tui
-source .venv/bin/activate
-lofi
+cd ~/Documents/lofi-focus-tui/ratatui-ui
+cargo build
+cd ..
+.venv/bin/lofi-serve --host 127.0.0.1 --port 8791 &
+ratatui-ui/target/debug/lofi-ui --url http://127.0.0.1:8791 --no-spawn
 ```
 
-The app is ready when it shows `backend: ace-step-http` and `message: ready`. Press `2`
-until the duration says `5 minutes`, then press `s` to generate and play a song. The
-first generation can take a few minutes. Generated audio is saved under
-`~/.cache/lofi-focus-tui/outputs`.
+You can also let `lofi-ui` spawn the daemon itself by setting `LOFI_SERVE_CMD=$PWD/.venv/bin/lofi-serve` and running `ratatui-ui/target/debug/lofi-ui`. If you prefer the original single-process Python Textual interface instead, run `lofi` with `.venv` activated.
 
-Press `e` after generation to export the WAV and metadata. The default export directory
-is `~/Music/lofi-focus-tui`.
+When the app shows `ace-step-http` and `idle`, press `2` until the duration reads `5 minutes`, then press `s` to generate and play your first clip. Generated audio is stored under `~/.cache/lofi-focus-tui/outputs`. Press `e` after generation to export both WAV and metadata to `~/Music/lofi-focus-tui`.
 
-### TUI controls
+## Controls and mouse navigation
+
+Shared session and playback keys work across both interfaces (`lofi-ui` and `lofi`):
 
 ```text
 i       edit the free-form prompt
 v       toggle instrumental or vocal mode
-s       start a session
+s       start a session (queues next take if one is already playing)
 space   pause or resume
-x       stop
-r       refresh status
-1       change focus
-p       change music preset
-2       change duration
-3       change energy
-4       change style
-5       change vibe
-6       cycle keys pin (auto or preset motif)
-7       cycle drums pin (auto or preset drum feel)
-8       cycle bass pin (auto or preset bass behavior)
-9       change texture
-t       change theme
-[       lower volume
-]       raise volume
-,       rewind 10 seconds
-.       forward 10 seconds
-0       restart current audio
+x       stop playback
+r       refresh status and history
+1       cycle focus mode
+p       cycle music preset
+2       cycle duration (5, 25, 30, 45, 60, or 90 minutes)
+3       cycle energy level
+4       cycle style tags
+5       cycle vibe
+t       cycle built-in themes and skins
+[ / ]   lower or raise volume by 10%
+, / .   rewind or seek forward 10 seconds
+0       restart current track from the beginning
+n       switch to the queued next track when ready
 l       toggle gapless loop playback
-f       star/unstar the active session
-e       export audio and metadata
-o       play a saved session from history (no regeneration)
-y       rerun a previous session at a longer duration
-h       open option guide
-Escape  stop editing the prompt or close the guide
+f       star or unstar the active session
+e       export audio and metadata to disk
+o       play a saved session from history without regenerating
+y       rerun a saved session at another duration with a fresh seed
+h       open the option and control guide
+Escape  close modal, collapse full-stage visualizer, or cancel prompt edit
 q       quit
 ```
 
-Press `o` to immediately play any recent saved session from disk without waiting
-for regeneration. Press `y` to open the rerun menu, pick a recent session by
-number, then press `Enter` to regenerate it at the next longer duration (or
-press a number to pick one). The rerun reuses the saved focus, preset, energy,
-style, vibe, texture, keys/drums/bass pins, prompt, and vocal mode — only the
-duration changes, and each rerun gets a fresh seed.
+In `lofi-ui`, `6` cycles the mastering profile, `c` cancels an in-flight background generation, `g` extends a saved session into a longer take using the original clip as reference audio, `w` cycles the visualizer (`spectrum`, `scope`, `vu`, `mirror`, `off`), `W` expands the visualizer to the full middle stage (`Esc` collapses it), `k` opens the Winamp skins browser and Museum search, and `C` toggles classic transport chrome. You can also click or scroll directly on session settings, volume and seek bars, recent history rows, the visualizer area, and modal items.
 
-Focus, music preset, energy, style, vibe, and the free-form prompt are separate choices. The
-prompt engine combines them into an ACE-Step prompt while leaving room for custom text.
-Named vibes (or free-form feeling words in `auto` mode) deterministically derive the
-musical key, tempo within the preset range, meter, and section-arc instrumentation.
+In the Python Textual TUI (`lofi`), keys `6`, `7`, and `8` pin the active preset's lead motif, drum feel, and bass behavior, while `9` cycles production texture (`clean`, `vinyl_crackle`, `tape_saturation`, `warm_analog`, `cassette`, `room_air`).
 
-Keys `6`, `7`, and `8` pin the lead motif, drum feel, and bass behavior from the
-active preset's ten variants (`auto` lets the seed pick); switching presets
-resets any pin that does not exist in the new preset's pool. Key `9` cycles the
-production texture (clean, vinyl crackle, tape saturation, warm analog,
-cassette, room air). These choices — plus focus, preset, style, vibe, duration,
-energy, and vocal mode — are remembered between runs.
+## Background queue and extending clips
 
-Music comes from nine genre presets: `classic_lofi`, `neo_soul`, `ambient_tape`,
-`jazz_vinyl`, `lofi_house`, `synthwave`, `city_pop`, `boom_bap`, and `peaceful_piano`.
-Each preset carries its own tempo range — energy picks the soft, natural, or livelier
-end of it — and ten prompt variations with different lead sounds, drum feels, and
-basslines. The session seed picks the variation, so the same seed reproduces the same
-take while new sessions explore the pool. Style tags such as `rainy, mellow` or
-`neon, retro` layer extra texture over any preset.
+Pressing `s` while a track is already playing starts generating the next session in the background without interrupting playback. Once the queued track is ready, press `n` to promote it or `c` to discard it.
 
-See [`docs/usage.md`](docs/usage.md) for the full option lists and guide behavior.
+Pressing `g` in `lofi-ui` opens the extend dialog for a saved clip. Pick a longer target duration (for example turning a 5-minute clip you liked into a 45- or 90-minute session) and the backend feeds your existing WAV as reference audio into ACE-Step so the longer render continues the same motif and sound world.
 
-### The quality loop
+## Audio-reactive visualizer and Winamp skins
 
-A built-in producer loop scores every generated session and adjusts prompts to
-fix what each take got wrong:
+The `now playing` panel and full-stage view (`W`) render real-time FFT and waveform telemetry from `lofi-serve` across five modes (`w` cycles them, left-clicking cycles forward, right-clicking cycles backward):
 
-- **Scoring:** a 60-second excerpt is rated with
-  [AudioBox Aesthetics](https://github.com/facebookresearch/audiobox-aesthetics)
-  (PQ/CE/CU/PC, 1–10, human-rater trained), plus loudness-envelope
-  measurements (`dip_ratio`, `sustained_fraction`) computed locally on every
-  track. The status line shows the result during playback:
-  `playing · quality PQ 8.2`.
-- **Auto refinement:** weak takes (CE/CU/PQ below 6.0, or dip/bed thresholds
-  crossed) are regenerated with escalated prompt wording and a fresh seed
-  *before* you hear them; the best attempt is the one saved and played.
-- **Next-session adjustment:** the scored report feeds adjustment phrases into
-  the next session's caption, so the prompt keeps improving run over run.
+- `spectrum` draws multi-row frequency bars colored by the skin gradient with floating gravity peak caps and a subtle background grid.
+- `scope` draws a high-resolution Braille oscilloscope across stacked rows, adding a second hue for stereo side separation when left and right channels diverge.
+- `vu` displays separate left and right RMS meters with peak-hold markers above a `-1` to `+1` phase correlation gauge.
+- `mirror` reflects spectrum bars outward symmetrically from the vertical center.
+- `off` hides the visualizer and pauses `/meter` HTTP polling to save CPU.
 
-Enable it in `config.toml`:
+Press `k` to browse built-in skins (`city_pop`, `neon_tokyo`, `vhs`, `sakura`, `midnight`, `cassette`, `arcade`, `rain`, plus additional bundled presets), import local Winamp `.wsz` archives, or search and install skins directly from the [Winamp Skin Museum](https://skins.webamp.org/). Importing or selecting a `.wsz` archive parses its `viscolor.txt`, `pledit.txt`, and `main.bmp` colors, applies the visualizer palette, and switches on classic transport chrome (`C` toggles chrome manually at any time).
 
-```toml
-[quality]
-backend = "audiobox"
-auto_refine = true
-max_refinement_attempts = 2   # total takes per session (2 = one retry)
-```
+## Sound presets, focus modes, and vibes
 
-The repo's `config.example.toml` ships `backend = "none"`, which still records
-the envelope measurements but scores nothing. With `backend = "audiobox"` but
-the `audiobox_aesthetics` package missing, reports degrade to envelope-only —
-sessions never fail because of analysis. Install it with
-`uv pip install --python .venv/bin/python audiobox_aesthetics requests` when
-you want scores. `scripts/tune_prompts.py` runs the same engine offline to
-tune preset words; `scripts/listen.py` A/B-compares any set of saved takes.
+All choices combine cleanly in the deterministic prompt engine and persist between sessions:
 
-Full guide: [`docs/quality-loop.md`](docs/quality-loop.md).
+- Focus modes (10): `deep_work`, `reading`, `coding`, `wind_down`, `creative_flow`, `study`, `sprint`, `late_night`, `meditation`, and `workout`.
+- Energy tiers (6): `ambient`, `low`, `chill`, `steady`, `high`, and `peak`, scaling tempo and rhythmic density within each preset's BPM window.
+- Style pairs (18): two-tag texture modifiers such as `lofi, neo_soul`, `rainy, mellow`, `neon, retro`, `dub, reverb`, `liquid, atmospheric`, `dark, warehouse`, and `organic, acoustic`.
+- Music presets (31): spanning lo-fi and acoustic (`classic_lofi`, `neo_soul`, `ambient_tape`, `jazz_vinyl`, `chillhop`, `bossa_nova`, `trip_hop`, `acoustic_folk`, `downtempo`, `dark_ambient`, `peaceful_piano`, `boom_bap`, `vaporwave`) plus electronic, club, and heavy bass (`lofi_house`, `synthwave`, `city_pop`, `experimental_bass`, `deep_dubstep`, `bass_house`, `uk_garage`, `liquid_dnb`, `melodic_techno`, `deep_house`, `afro_house`, `breakbeat`, `neurofunk`, `riddim`, `jungle`, `phonk`, `tech_house`, `psytrance`). Each preset carries 10 distinct lead, drum, and bass variants.
+- Vibes (39): `auto` (derives key, tempo, meter, and instrumentation from free-form text), 18 mood and atmospheric vibes (`warm_nostalgia`, `rainy_melancholy`, `hypnotic`, `ethereal`, `euphoric`, `spooky`, `lush`, `dusty`, `hazy`, `misty`, `tranquil`, and more), and 20 club/bass synthesis vibes (`glorpy`, `wonky`, `wobbly`, `froggy`, `stanky`, `scrunchy`, `sludge`, `bouncy`, `bubbly`, `donky`, `rolling`, `acidic`, `gritty`, `crunchy`, `crispy`, `tribal`, `gnarly`, `filthy`, `chunky`, `murky`) that expand colloquial descriptors into synthesis cues ACE-Step handles well.
 
-### Troubleshooting
+See [`docs/usage.md`](docs/usage.md) for the complete option tables.
 
-- **ACE-Step health check fails:** verify that the remote service is running at
-  `192.168.1.100:8001`, that the Lofi machine can reach it, and that the firewall allows
-  TCP port `8001`.
-- **Something else answers on the port:** `lofi-doctor` distinguishes an unreachable
-  service from a wrong one — if an HTTP server answers `/health` but does not expose the
-  ACE-Step task API (`/release_task`), it reports which host is wrong and how to start
-  the API server on the GPU host (`uv run acestep-api`).
-- **The app shows the wrong backend:** check `config.toml`, or run
-  `LOFI_BACKEND=ace-step-http lofi` for a one-off override.
-- **No sound:** the generated WAV is still saved. Confirm that an audio output device is
-  available and that the `[playback]` extra was installed.
-- **A request times out:** leave `timeout_seconds = 1800.0` and check the ACE-Step service
-  logs. Five-minute generation can take several minutes on the remote GPU.
+## Studio mastering and the quality loop
 
-For advanced configuration and diagnostics, see [`docs/configuration.md`](docs/configuration.md),
-[`docs/ace-step.md`](docs/ace-step.md), and the `lofi-doctor` command documented in
-[`docs/usage.md`](docs/usage.md).
+Every finished track passes through an optional post-processing chain before playback and export (`[mastering]` in `config.toml`), using `pedalboard` when installed or a pure-NumPy IIR/compressor fallback. The seven profiles are `auto` (picks `warm_tape`, `lofi_vinyl`, `punchy`, or `clean` from the preset and texture), `studio`, `warm_tape`, `lofi_vinyl`, `punchy`, `clean`, and `off`.
+
+A local producer loop also inspects finished audio:
+
+- Envelope metrics (`dip_ratio` and `sustained_fraction`) run on every track, and optional [AudioBox Aesthetics](https://github.com/facebookresearch/audiobox-aesthetics) scoring rates production quality (PQ/CE/CU/PC, 1 to 10). Playback displays the active score when available (`playing · quality PQ 8.2`).
+- Takes that fall below CE/CU/PQ thresholds (`6.0`) or cross envelope bounds regenerate automatically with tightened prompt constraints before playback, keeping the best attempt.
+- Report findings carry forward as prompt adjustments on subsequent sessions.
+
+Enable AudioBox scoring in `config.toml` and install the optional scorer with `uv pip install --python .venv/bin/python audiobox_aesthetics requests` (`config.example.toml` defaults to `backend = "none"`, which keeps local envelope checks enabled without requiring AudioBox). Read [`docs/quality-loop.md`](docs/quality-loop.md) for tuning and calibration details.
+
+## Troubleshooting
+
+- ACE-Step health check fails: confirm the service is running at the address in `[ace_step_http]` and that TCP port `8001` (or your configured port) is reachable from this machine.
+- Another process answers on the port: `lofi-doctor` checks both `/health` and `/release_task` to tell an unrelated HTTP server apart from ACE-Step.
+- Wrong backend shown: inspect `config.toml`, or pass `LOFI_BACKEND=ace-step-http` for a one-off override.
+- No audio output: the WAV still saves to disk; verify your local audio output device and confirm you installed `.[playback]`.
+- Request timeout on long tracks: keep `timeout_seconds = 1800.0` in `[ace_step_http]` because multi-minute renders can take several minutes depending on GPU load.
+
+See [`docs/configuration.md`](docs/configuration.md), [`docs/ace-step.md`](docs/ace-step.md), and [`docs/usage.md`](docs/usage.md) for full configuration and diagnostics.
 
 ## Development
 
@@ -211,37 +170,26 @@ source .venv/bin/activate
 python -m pip install -e ".[dev,playback]"
 ```
 
-The app reads `config.toml` from the repository directory, then from
-`~/.config/lofi-focus-tui/config.toml`. `config.toml` is git-ignored, so local settings
-such as LAN IPs and API keys stay out of the repository.
-
-Run the local checks:
+Configuration loads from `config.toml` in the repository root first, then `~/.config/lofi-focus-tui/config.toml`. Run the full local test and smoke suite:
 
 ```bash
-ruff check src tests
-pytest -q
+ruff check src tests scripts/vibe_prompt.py scripts/master_wav.py ratatui-ui/scripts/smoke_test.py
+pytest -q --deselect tests/test_live_ace_step_http.py
+(cd ratatui-ui && cargo test && cargo build)
+.venv/bin/python ratatui-ui/scripts/smoke_test.py
 ```
 
-### Mock mode
+### Mock mode and live UAT
 
-Mock mode does not require ACE-Step and runs in the same single-process app:
+Mock mode runs without an ACE-Step server:
 
 ```bash
 LOFI_BACKEND=mock lofi
 ```
 
-Press `s` to start a mock session. Run diagnostics with:
+Run `lofi-doctor` for environment diagnostics. Sessions save under `~/.cache/lofi-focus-tui/outputs` and history lives at `~/.cache/lofi-focus-tui/history.jsonl`.
 
-```bash
-lofi-doctor
-```
-
-Saved sessions are written under `~/.cache/lofi-focus-tui/outputs`, with history at
-`~/.cache/lofi-focus-tui/history.jsonl`.
-
-## ACE-Step-1.5 HTTP smoke test
-
-The live UAT uses the remote ACE-Step service and verifies a five-minute request:
+When a live ACE-Step-1.5 server is running, verify end-to-end 5-minute generation with:
 
 ```bash
 LOFI_UAT_ACE_STEP_BASE_URL=http://192.168.1.100:8001 \
@@ -249,10 +197,7 @@ LOFI_UAT_ACE_STEP_SECONDS=300 \
 pytest tests/test_live_ace_step_http.py -v
 ```
 
-Use the fake-pipeline tests for normal development. Run the live test only when the
-remote ACE-Step service is available.
-
-More detail:
+Additional references:
 
 - [Usage](docs/usage.md)
 - [Configuration](docs/configuration.md)

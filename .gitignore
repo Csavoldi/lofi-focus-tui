@@ -15,3 +15,4 @@ config.toml
 .mimosa/
 models/
 /ratatui-ui/target/
+.superpowers/
